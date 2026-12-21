@@ -1,0 +1,57 @@
+services:
+  caddy-staging:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+      args:
+        VITE_API_URL: /api
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    environment:
+      DOMAIN: :80
+    depends_on:
+      - server-staging
+    networks:
+      - staging_net
+
+  server-staging:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: 5000
+      NODE_ENV: staging
+      MONGO_URI: mongodb://mongo-staging:27017/gridlok_staging
+      REDIS_URL: redis://redis-staging:6379
+      JUDGE0_API_URL: ${STAGING_JUDGE0_URL:-http://host.docker.internal:2358}
+      JWT_SECRET: ${STAGING_JWT_SECRET:-staging-secret-change-me}
+      CLIENT_URL: http://localhost:8080
+      REQUIRE_EMAIL_VERIFICATION: "false"
+    depends_on:
+      - mongo-staging
+      - redis-staging
+    networks:
+      - staging_net
+
+  mongo-staging:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_staging_data:/data/db
+    networks:
+      - staging_net
+
+  redis-staging:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - staging_net
+
+volumes:
+  mongo_staging_data:
+
+networks:
+  staging_net:
+    driver: bridge

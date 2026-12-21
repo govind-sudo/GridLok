@@ -1,0 +1,103 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --gridlok-accent: #00ff88;
+  --gridlok-accent-rgb: 0, 255, 136;
+  --tier-primary: #fbbf24;
+  --tier-glow: rgba(251, 191, 36, 0.4);
+}
+
+html[data-accent='purple'] {
+  --gridlok-accent: #a855f7;
+  --gridlok-accent-rgb: 168, 85, 247;
+}
+
+html[data-accent='cyan'] {
+  --gridlok-accent: #22d3ee;
+  --gridlok-accent-rgb: 34, 211, 238;
+}
+
+@layer base {
+  body {
+    background-color: #07070b;
+    color: #f4f4f5;
+    font-family: 'Space Grotesk', system-ui, sans-serif;
+    overflow-x: hidden;
+  }
+}
+
+/* Esports Tactical Grid + Subtle Radial Glow Backdrop */
+.bg-cyber-grid {
+  background-color: #07070b;
+  background-image:
+    radial-gradient(circle at 18% 12%, rgba(168, 85, 247, 0.13), transparent 42%),
+    radial-gradient(circle at 82% 8%, rgba(0, 255, 136, 0.10), transparent 38%),
+    radial-gradient(circle at 50% 90%, rgba(56, 189, 248, 0.08), transparent 45%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.032) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.032) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 44px 44px, 44px 44px;
+  background-attachment: fixed;
+}
+
+/* Subtle floating scanline / energy shimmer overlay */
+.bg-esports-particles {
+  background-image:
+    radial-gradient(1.5px 1.5px at 24px 36px, rgba(0, 255, 136, 0.25), transparent),
+    radial-gradient(1.5px 1.5px at 140px 90px, rgba(168, 85, 247, 0.28), transparent),
+    radial-gradient(1px 1px at 90px 150px, rgba(56, 189, 248, 0.25), transparent);
+  background-size: 180px 180px;
+}
+
+/* Clipped Angular Esports Shapes */
+.clip-angular {
+  clip-path: polygon(
+    14px 0%,
+    100% 0%,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    0% 100%,
+    0% 14px
+  );
+}
+
+.clip-angular-sm {
+  clip-path: polygon(
+    8px 0%,
+    100% 0%,
+    100% calc(100% - 8px),
+    calc(100% - 8px) 100%,
+    0% 100%,
+    0% 8px
+  );
+}
+
+.clip-angular-lg {
+  clip-path: polygon(
+    22px 0%,
+    100% 0%,
+    100% calc(100% - 22px),
+    calc(100% - 22px) 100%,
+    0% 100%,
+    0% 22px
+  );
+}
+
+.clip-blade {
+  clip-path: polygon(10px 0%, 100% 0%, calc(100% - 10px) 100%, 0% 100%);
+}
+
+.clip-hex {
+  clip-path: polygon(50% 0%, 95% 25%, 95% 75%, 50% 100%, 5% 75%, 5% 25%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sheen,
+  .animate-radar,
+  .animate-pulse-glow,
+  .animate-pulse,
+  .animate-spin {
+    animation: none !important;
+  }
+}

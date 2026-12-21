@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07070b"/>
+      <stop offset="55%" stop-color="#0d111a"/>
+      <stop offset="100%" stop-color="#170c2b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00ff88"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <g stroke="rgba(255,255,255,0.05)" stroke-width="1">
+    <path d="M0 120 H1200 M0 240 H1200 M0 360 H1200 M0 480 H1200"/>
+    <path d="M200 0 V630 M400 0 V630 M600 0 V630 M800 0 V630 M1000 0 V630"/>
+  </g>
+  <rect x="80" y="80" width="1040" height="470" fill="rgba(12,14,22,0.8)" stroke="url(#accent)" stroke-width="3"/>
+  <text x="140" y="210" fill="#00ff88" font-family="monospace" font-size="24" font-weight="bold" letter-spacing="6">COMPETITIVE 1V1 DSA ARENA</text>
+  <text x="140" y="315" fill="#ffffff" font-family="sans-serif" font-size="96" font-weight="900">GRIDLOK</text>
+  <text x="140" y="385" fill="#a1a1aa" font-family="sans-serif" font-size="30">Blitz 5m · Rapid 10m · Classic 20m · Live Elo Ladder · Daily Challenges</text>
+  <rect x="140" y="435" width="320" height="54" fill="#00ff88"/>
+  <text x="300" y="471" text-anchor="middle" fill="#07070b" font-family="sans-serif" font-size="22" font-weight="900">LOCK IN. OUTCODE.</text>
+</svg>

@@ -1,0 +1,13 @@
+User-agent: *
+Allow: /
+Allow: /leaderboard
+Allow: /daily/leaderboard
+Allow: /ranks
+Allow: /terms
+Allow: /privacy
+Allow: /fair-play
+Allow: /contact
+Disallow: /admin
+Disallow: /api/
+Disallow: /match/
+Sitemap: /sitemap.xml

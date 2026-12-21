@@ -1,0 +1,82 @@
+name: GridLok CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Server Dependencies
+        working-directory: server
+        run: npm ci
+
+      - name: Install Client Dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Security Audit (Warn on High, Fail on Critical)
+        run: |
+          (cd server && npm audit --omit=dev --audit-level=high || echo "::warning::Server production dependencies have high-severity npm audit findings")
+          (cd client && npm audit --omit=dev --audit-level=high || echo "::warning::Client production dependencies have high-severity npm audit findings")
+          (cd server && npm audit --omit=dev --audit-level=critical)
+          (cd client && npm audit --omit=dev --audit-level=critical)
+
+      - name: Run Server Unit & Security Tests
+        working-directory: server
+        run: npm test
+
+      - name: Build Client Production Bundle
+        working-directory: client
+        run: npm run build
+
+  deploy-staging:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to Staging Host (Rolling Update)
+        if: secrets.STAGING_SSH_HOST != ''
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.STAGING_SSH_HOST }}
+          username: ${{ secrets.STAGING_SSH_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          script: |
+            cd /opt/gridlok-staging
+            git pull origin main
+            docker compose -f docker-compose.staging.yml up -d --build --remove-orphans
+
+  deploy-production:
+    needs: deploy-staging
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production # Configure Required Reviewers in GitHub Settings -> Environments -> production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zero-Downtime Rolling Deploy to Production
+        if: secrets.PROD_SSH_HOST != ''
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.PROD_SSH_HOST }}
+          username: ${{ secrets.PROD_SSH_USER }}
+          key: ${{ secrets.PROD_SSH_KEY }}
+          script: |
+            cd /opt/gridlok
+            git pull origin main
+            docker compose -f docker-compose.prod.yml build server caddy
+            docker compose -f docker-compose.prod.yml up -d --no-deps --scale server=3 server
+            sleep 8
+            docker compose -f docker-compose.prod.yml up -d --no-deps --scale server=2 server
+            docker compose -f docker-compose.prod.yml up -d --no-deps caddy
