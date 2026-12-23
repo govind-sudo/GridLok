@@ -46,11 +46,15 @@ services:
   redis-staging:
     image: redis:7-alpine
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_staging_data:/data
     networks:
       - staging_net
 
 volumes:
   mongo_staging_data:
+  redis_staging_data:
 
 networks:
   staging_net:

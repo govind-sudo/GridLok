@@ -43,6 +43,7 @@ services:
       NODE_ENV: production
       INSTANCE_COUNT: 1
       NODE_OPTIONS: "--max-old-space-size=1024"
+      UV_THREADPOOL_SIZE: "16"
       REDIS_URL: redis://redis:6379
       JUDGE0_API_URL: http://judge0-server:2358
       JUDGE_QUEUE_CONCURRENCY: 3
@@ -66,7 +67,7 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     # noeviction guarantees BullMQ job/lock keys are never silently dropped under pressure
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     volumes:
       - redis_data:/data
     mem_limit: 320m

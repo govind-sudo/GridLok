@@ -1,4 +1,4 @@
-import Match from '../models/Match.js';
+import { mutateLiveMatchState } from './matchStateStore.js';
 
 const BOT_DELAY_RANGES_MS = {
   easy: [18000, 35000],
@@ -47,40 +47,46 @@ export function clearBotTimers(matchId, botTimersMap) {
   botTimersMap.delete(matchId);
 }
 
+/**
+ * Updates bot solve progress exclusively in Redis/in-memory live match store
+ * (0 Mongo reads/writes during live match; flushed once on match end).
+ */
 export async function recordBotSolve({ matchId, problem }) {
-  const match = await Match.findById(matchId);
-  if (!match || match.status !== 'active' || !match.startedAt || !match.endsAt) {
-    return null;
-  }
-  if (Date.now() > match.endsAt.getTime()) {
-    return null;
-  }
-
-  const botPlayer = match.players[1];
-  if (!botPlayer || !botPlayer.isBot) return null;
-
-  const alreadySolved = botPlayer.solvedProblems.some(
-    (s) => s.problem.toString() === problem._id.toString()
-  );
-  if (alreadySolved) return null;
-
-  const solvedAtMs = Math.max(0, Date.now() - match.startedAt.getTime());
-  botPlayer.solvedProblems.push({ problem: problem._id, solvedAtMs });
-  botPlayer.score += problem.points;
-  if (match.firstBloodSlot === null || match.firstBloodSlot === undefined) {
-    match.firstBloodSlot = 1;
-  }
-  const humanPlayer = match.players[0];
-  if (humanPlayer) {
-    const deficit = botPlayer.score - (humanPlayer.score || 0);
-    if (deficit > (humanPlayer.maxDeficit || 0)) {
-      humanPlayer.maxDeficit = deficit;
+  let botSolvedAll = false;
+  const res = await mutateLiveMatchState(matchId, (state) => {
+    if (state.status !== 'active' || !state.startedAtMs || !state.endsAtMs) {
+      return false;
     }
-  }
-  await match.save();
+    if (Date.now() > state.endsAtMs) return false;
 
+    const botPlayer = state.players[1];
+    if (!botPlayer || !botPlayer.isBot) return false;
+
+    const alreadySolved = botPlayer.solvedProblems.some(
+      (s) => String(s.problem) === String(problem._id)
+    );
+    if (alreadySolved) return false;
+
+    const solvedAtMs = Math.max(0, Date.now() - state.startedAtMs);
+    botPlayer.solvedProblems.push({ problem: String(problem._id), solvedAtMs });
+    botPlayer.score += problem.points;
+    if (state.firstBloodSlot === null || state.firstBloodSlot === undefined) {
+      state.firstBloodSlot = 1;
+    }
+    const humanPlayer = state.players[0];
+    if (humanPlayer) {
+      const deficit = botPlayer.score - (humanPlayer.score || 0);
+      if (deficit > (humanPlayer.maxDeficit || 0)) {
+        humanPlayer.maxDeficit = deficit;
+      }
+    }
+    botSolvedAll = botPlayer.solvedProblems.length >= state.problems.length;
+    return true;
+  });
+
+  if (!res || !res.outcome) return null;
   return {
-    match,
-    botSolvedAll: botPlayer.solvedProblems.length >= match.problems.length,
+    match: res.state,
+    botSolvedAll,
   };
 }

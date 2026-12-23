@@ -50,13 +50,31 @@ export function sanitizeNoSqlMiddleware(req, _res, next) {
   next();
 }
 
+export function getCookiePolicyOptions() {
+  const isProd = process.env.NODE_ENV === 'production';
+  const crossSubdomain = process.env.CROSS_SUBDOMAIN_AUTH === 'true';
+  const cookieDomain = crossSubdomain && process.env.COOKIE_DOMAIN ? process.env.COOKIE_DOMAIN.trim() : undefined;
+  const secure =
+    process.env.COOKIE_SECURE === 'false'
+      ? false
+      : process.env.COOKIE_SECURE === 'true'
+        ? true
+        : isProd || crossSubdomain;
+
+  return {
+    sameSite: crossSubdomain ? 'none' : 'lax',
+    secure,
+    ...(cookieDomain ? { domain: cookieDomain } : {}),
+    path: '/',
+  };
+}
+
 export function issueCsrfCookie(res) {
   const token = crypto.randomBytes(24).toString('hex');
+  const policy = getCookiePolicyOptions();
   res.cookie('gridlok_csrf', token, {
+    ...policy,
     httpOnly: false,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    path: '/',
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
   return token;

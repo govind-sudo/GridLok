@@ -44,7 +44,9 @@ dotenv.config();
 
 const PORT = process.env.PORT || 5000;
 const MONGO_URI = process.env.MONGO_URI;
-const ALLOWED_ORIGINS = (process.env.CLIENT_URL || 'http://localhost:5173')
+const domainOrigin = process.env.DOMAIN ? `https://${process.env.DOMAIN.trim()}` : '';
+const rawOrigins = process.env.CLIENT_URL || domainOrigin || 'http://localhost:5173';
+const ALLOWED_ORIGINS = rawOrigins
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);

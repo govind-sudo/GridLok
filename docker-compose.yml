@@ -2,6 +2,9 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
     ports:
       - "6379:6379"
 
@@ -59,4 +62,5 @@ services:
       REDIS_PASSWORD: judge0_redis_pass
 
 volumes:
+  redis_data:
   judge0_pgdata:

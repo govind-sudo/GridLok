@@ -14,6 +14,15 @@ import { logger } from './logger.js';
 import { TIME_CONTROLS } from './matchmaking.js';
 import { applyMatchRatings } from './rating.js';
 import { getRedisClient, isRedisReady } from './redis.js';
+import {
+  appendLiveAntiCheatEvent,
+  consumeLiveMatchForFlush,
+  getLiveAntiCheatEvents,
+  getLiveMatchState,
+  initLiveMatchState,
+  mutateLiveMatchState,
+  validateLiveMatchState,
+} from './matchStateStore.js';
 import { recordProblemAttempt, updateUserProblemStatus } from './problemStats.js';
 import { recordMatchEndProgression, recordSolveProgression } from './progression.js';
 
@@ -249,18 +258,22 @@ export async function buildViewerMatchState(match, viewerUserId) {
     return buildResultPayload(match, orderedProblems);
   }
 
-  const viewerSlot = getParticipantSlot(match, viewerUserId);
+  // Prefer live Redis/memory state for active matches to read zero-lag scores without extra Mongo writes
+  const liveState = match.status === 'active' ? await getLiveMatchState(match._id) : null;
+  const viewDoc = liveState || match;
+
+  const viewerSlot = getParticipantSlot(viewDoc, viewerUserId);
   const opponentSlot = viewerSlot === 0 ? 1 : 0;
-  const opponent = match.players[opponentSlot];
+  const opponent = viewDoc.players[opponentSlot];
   const oppDisconnectDeadline = opponent?.user
     ? await getDisconnectDeadline(match._id, opponent.user)
     : null;
 
   const base = {
     matchId: String(match._id),
-    status: match.status,
-    timeControl: match.timeControl,
-    isRated: match.isRated,
+    status: viewDoc.status,
+    timeControl: viewDoc.timeControl,
+    isRated: viewDoc.isRated,
     viewerSlot,
     totalProblems: orderedProblems.length,
     problemMeta: orderedProblems.map((p) => ({
@@ -268,8 +281,8 @@ export async function buildViewerMatchState(match, viewerUserId) {
       points: p.points,
       topics: p.topics || [],
     })),
-    firstBloodSlot: match.firstBloodSlot ?? null,
-    players: formatPlayersSummary(match, orderedProblems),
+    firstBloodSlot: viewDoc.firstBloodSlot ?? null,
+    players: formatPlayersSummary(viewDoc, orderedProblems),
     serverNow: Date.now(),
     opponentDisconnectDeadline: oppDisconnectDeadline,
   };
@@ -281,7 +294,7 @@ export async function buildViewerMatchState(match, viewerUserId) {
     };
   }
 
-  const viewer = match.players[viewerSlot];
+  const viewer = viewDoc.players[viewerSlot];
   const currentIdx = viewer.solvedProblems.length;
   const currentProblem =
     currentIdx < orderedProblems.length
@@ -434,12 +447,31 @@ export async function finishMatch(matchId, forcedWinnerSlot, reason) {
     }
 
     clearAllTimersForMatch(id);
+    const { state: liveState, antiCheatEvents: batchedAc } = await consumeLiveMatchForFlush(id);
     await clearLiveStateFromRedis(id);
+
+    // Merge Redis live progress + batched anti-cheat events back for final atomic Mongo persistence
+    const effectivePlayers = liveState?.players || claimed.players;
+    const effectiveFirstBlood = liveState?.firstBloodSlot ?? claimed.firstBloodSlot ?? null;
+    const effectiveSubmissions = liveState?.submissions?.length
+      ? liveState.submissions
+      : claimed.submissions || [];
+    const effectiveAcEvents = batchedAc?.length
+      ? batchedAc
+      : claimed.antiCheatEvents || [];
+
+    const workingForEval = {
+      ...claimed.toObject(),
+      players: effectivePlayers,
+      firstBloodSlot: effectiveFirstBlood,
+      submissions: effectiveSubmissions,
+      antiCheatEvents: effectiveAcEvents,
+    };
 
     const winnerSlot =
       forcedWinnerSlot !== undefined && forcedWinnerSlot !== null
         ? forcedWinnerSlot
-        : resolveTimeoutWinner(claimed);
+        : resolveTimeoutWinner(workingForEval);
 
     const resultReason =
       winnerSlot === null && reason === 'timeout' ? 'draw' : reason;
@@ -465,7 +497,7 @@ export async function finishMatch(matchId, forcedWinnerSlot, reason) {
     const orderedProblems = await fetchOrderedProblemMeta(claimed.problems);
     const problemsById = new Map(orderedProblems.map((p) => [String(p._id), p]));
 
-    const antiCheat = evaluateMatchAntiCheat(claimed, problemsById);
+    const antiCheat = evaluateMatchAntiCheat(workingForEval, problemsById);
     const finalStatus = antiCheat.flagged ? 'under review' : 'finished';
 
     if (antiCheat.flagged) {
@@ -474,6 +506,48 @@ export async function finishMatch(matchId, forcedWinnerSlot, reason) {
         'Match flagged for anti-cheat review'
       );
     }
+
+    // Batch solve progressions + end-of-match progression together at match end
+    for (let s = 0; s < 2; s += 1) {
+      const p = effectivePlayers[s];
+      if (!p?.user) continue;
+      let solveXp = 0;
+      const solveBadges = [];
+      for (const sp of p.solvedProblems || []) {
+        const probMeta = problemsById.get(String(sp.problem));
+        if (!probMeta) continue;
+        try {
+          const spRes = await recordSolveProgression({
+            userId: p.user,
+            problem: probMeta,
+            isMatch: true,
+            solveTimeMs: sp.solveTimeMs ?? sp.solvedAtMs,
+          });
+          solveXp += spRes.xpEarned || 0;
+          solveBadges.push(...(spRes.newBadges || []));
+        } catch {
+          // Non-blocking
+        }
+      }
+      try {
+        const prog = await recordMatchEndProgression({
+          userId: p.user,
+          timeControl: claimed.timeControl,
+          won: winnerSlot === s,
+          isDraw: winnerSlot === null,
+          gotFirstBlood: effectiveFirstBlood === s,
+          wasComeback: (p.maxDeficit || 0) >= 2,
+          wrongCount: p.wrongSubmissions || 0,
+        });
+        p.xpEarned = (p.xpEarned || 0) + solveXp + prog.xpEarned;
+        p.newBadges = [...new Set([...(p.newBadges || []), ...solveBadges, ...prog.newBadges])];
+      } catch (progErr) {
+        logger.warn({ err: progErr.message }, 'Progression update skipped');
+      }
+    }
+
+    effectivePlayers[0].ratingAfter = ratingAfter0;
+    effectivePlayers[1].ratingAfter = ratingAfter1;
 
     const winnerUserId =
       winnerSlot !== null && claimed.players[winnerSlot]?.user
@@ -488,39 +562,18 @@ export async function finishMatch(matchId, forcedWinnerSlot, reason) {
           winner: winnerUserId,
           winnerSlot,
           resultReason,
+          firstBloodSlot: effectiveFirstBlood,
           flagReason: antiCheat.flagReason,
           similarityScore: antiCheat.similarityScore,
-          'players.0.ratingAfter': ratingAfter0,
-          'players.1.ratingAfter': ratingAfter1,
+          antiCheatEvents: effectiveAcEvents,
+          submissions: effectiveSubmissions,
+          players: effectivePlayers,
         },
       },
       { new: true }
     );
 
     if (!updated) return null;
-
-    // Record end-of-match XP, daily missions, and badges for human participants
-    for (let s = 0; s < 2; s += 1) {
-      const p = updated.players[s];
-      if (!p?.user) continue;
-      try {
-        const prog = await recordMatchEndProgression({
-          userId: p.user,
-          timeControl: updated.timeControl,
-          won: winnerSlot === s,
-          isDraw: winnerSlot === null,
-          gotFirstBlood: updated.firstBloodSlot === s,
-          wasComeback: (p.maxDeficit || 0) >= 2,
-          wrongCount: p.wrongSubmissions || 0,
-        });
-        updated.players[s].xpEarned = (updated.players[s].xpEarned || 0) + prog.xpEarned;
-        const merged = [...new Set([...(updated.players[s].newBadges || []), ...prog.newBadges])];
-        updated.players[s].newBadges = merged;
-      } catch (progErr) {
-        logger.warn({ err: progErr.message }, 'Progression update skipped');
-      }
-    }
-    await updated.save();
 
     const payload = buildResultPayload(updated, orderedProblems);
     if (ioInstance) {
@@ -554,6 +607,7 @@ async function activateMatch(matchId) {
   match.startedAt = startedAt;
   match.endsAt = endsAt;
   await match.save();
+  await initLiveMatchState(match);
   await syncLiveStateToRedis(match);
 
   const endTimer = setTimeout(() => {
@@ -561,6 +615,7 @@ async function activateMatch(matchId) {
       logger.error({ err: err.message, matchId: id }, 'Match timeout error')
     );
   }, durationMs);
+  endTimer.unref?.();
   endMatchTimers.set(id, endTimer);
 
   const orderedProblems = await fetchOrderedProblemMeta(match.problems);
@@ -724,25 +779,23 @@ export async function recordAntiCheatEvent({
   length = 0,
 }) {
   if (!['tab_switch', 'large_paste'].includes(type)) return;
-  const match = await Match.findById(matchId);
-  if (!match || !match.isRated || match.status !== 'active') return;
-  if (getParticipantSlot(match, userId) === -1) return;
+  let state = await getLiveMatchState(matchId);
+  if (!state) {
+    const doc = await Match.findById(matchId);
+    if (!doc) return;
+    state = doc;
+  }
+  if (!state.isRated || state.status !== 'active') return;
+  if (getParticipantSlot(state, userId) === -1) return;
 
-  await Match.updateOne(
-    { _id: matchId, status: 'active' },
-    {
-      $push: {
-        antiCheatEvents: {
-          user: userId,
-          username,
-          type,
-          timestamp: new Date(),
-          durationMs: Math.max(0, Number(durationMs) || 0),
-          length: Math.max(0, Number(length) || 0),
-        },
-      },
-    }
-  );
+  await appendLiveAntiCheatEvent(matchId, {
+    user: userId,
+    username,
+    type,
+    timestamp: new Date(),
+    durationMs: Math.max(0, Number(durationMs) || 0),
+    length: Math.max(0, Number(length) || 0),
+  });
 }
 
 export async function handleMatchRun({ socket, matchId, language, code, customTestCases }) {
@@ -754,7 +807,10 @@ export async function handleMatchRun({ socket, matchId, language, code, customTe
     });
   }
 
-  const match = await Match.findById(matchId);
+  let match = await getLiveMatchState(matchId);
+  if (!match) {
+    match = await Match.findById(matchId);
+  }
   if (!match) {
     return socket.emit('match:error', { message: 'Match not found' });
   }
@@ -762,7 +818,8 @@ export async function handleMatchRun({ socket, matchId, language, code, customTe
   if (slot === -1) {
     return socket.emit('match:error', { message: 'Not a participant in this match' });
   }
-  if (match.status !== 'active' || !match.endsAt || Date.now() > match.endsAt.getTime()) {
+  const endsAtMs = match.endsAtMs || (match.endsAt ? new Date(match.endsAt).getTime() : 0);
+  if (match.status !== 'active' || !endsAtMs || Date.now() > endsAtMs) {
     return socket.emit('match:error', { message: 'Match is no longer active' });
   }
 
@@ -821,7 +878,13 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
     });
   }
 
-  const match = await Match.findById(matchId);
+  let match = await getLiveMatchState(matchId);
+  if (!match) {
+    const dbDoc = await Match.findById(matchId);
+    if (dbDoc) {
+      match = await initLiveMatchState(dbDoc);
+    }
+  }
   if (!match) {
     return socket.emit('match:error', { message: 'Match not found' });
   }
@@ -829,7 +892,8 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
   if (slot === -1) {
     return socket.emit('match:error', { message: 'Not a participant in this match' });
   }
-  if (match.status !== 'active' || !match.endsAt || Date.now() > match.endsAt.getTime()) {
+  const endsAtMs = match.endsAtMs || (match.endsAt ? new Date(match.endsAt).getTime() : 0);
+  if (match.status !== 'active' || !endsAtMs || Date.now() > endsAtMs) {
     return socket.emit('match:error', { message: 'Submission rejected: match has ended' });
   }
 
@@ -855,7 +919,7 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
     });
   } catch (err) {
     if (err instanceof JudgeCircuitOpenError) {
-      await voidMatchDueToJudgeOutage(match._id, 'judge-outage');
+      await voidMatchDueToJudgeOutage(match.matchId || match._id, 'judge-outage');
       return socket.emit('match:error', {
         message: 'Judge service outage detected — match voided with no rating change.',
         circuitOpen: true,
@@ -871,53 +935,93 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
     throw err;
   }
 
-  const freshMatch = await Match.findById(matchId);
-  if (
-    !freshMatch ||
-    freshMatch.status !== 'active' ||
-    !freshMatch.endsAt ||
-    Date.now() > freshMatch.endsAt.getTime()
-  ) {
-    return socket.emit('match:error', { message: 'Submission arrived after match ended' });
+  const acSnapshot = match.isRated ? await getLiveAntiCheatEvents(matchId) : [];
+  const orderedProblems = await fetchOrderedProblemMeta(match.problems);
+
+  let rejectedReason = null;
+  let nextIdxAfter = curIdx;
+  let solvedAll = false;
+  let isFirstBloodNow = false;
+  let problemSolveTimeMs = 0;
+
+  const mutated = await mutateLiveMatchState(matchId, (live) => {
+    if (!live || live.status !== 'active' || !live.endsAtMs || Date.now() > live.endsAtMs) {
+      rejectedReason = 'Submission arrived after match ended';
+      return false;
+    }
+    const freshPlayer = live.players[slot];
+    if (freshPlayer.solvedProblems.length !== curIdx) {
+      rejectedReason = 'Problem already solved';
+      return false;
+    }
+
+    const nowMs = Date.now();
+    const startMs = live.startedAtMs;
+    const prevSolveOffset =
+      freshPlayer.solvedProblems.length > 0
+        ? freshPlayer.solvedProblems[freshPlayer.solvedProblems.length - 1].solvedAtMs
+        : 0;
+    problemSolveTimeMs = Math.max(0, nowMs - (startMs + prevSolveOffset));
+
+    if (live.isRated) {
+      const userEvents = acSnapshot.filter((e) => String(e.user) === userId);
+      const { suspicionScore, suspicionReasons } = computeSubmissionSuspicion({
+        difficulty: problem.difficulty,
+        solveTimeMs: problemSolveTimeMs,
+        userEvents,
+        nowMs,
+      });
+
+      live.submissions.push({
+        user: socket.user._id,
+        slot,
+        problem: problem._id,
+        language,
+        code,
+        passed: execution.passed,
+        solveTimeMs: problemSolveTimeMs,
+        suspicionScore,
+        suspicionReasons,
+      });
+    }
+
+    if (execution.passed) {
+      const solvedAtMs = Math.max(0, nowMs - startMs);
+      freshPlayer.solvedProblems.push({
+        problem: String(problem._id),
+        solvedAtMs,
+        solveTimeMs: problemSolveTimeMs,
+      });
+      freshPlayer.score += problem.points;
+
+      if (live.firstBloodSlot === null || live.firstBloodSlot === undefined) {
+        live.firstBloodSlot = slot;
+        isFirstBloodNow = true;
+      }
+
+      const oppSlot = slot === 0 ? 1 : 0;
+      const oppPlayer = live.players[oppSlot];
+      const oppDeficit = freshPlayer.score - (oppPlayer.score || 0);
+      if (oppDeficit > (oppPlayer.maxDeficit || 0)) {
+        oppPlayer.maxDeficit = oppDeficit;
+      }
+
+      nextIdxAfter = freshPlayer.solvedProblems.length;
+      if (nextIdxAfter >= orderedProblems.length) {
+        solvedAll = true;
+      }
+    } else {
+      freshPlayer.wrongSubmissions += 1;
+    }
+    return true;
+  });
+
+  if (!mutated || !mutated.outcome) {
+    return socket.emit('match:error', { message: rejectedReason || 'Submission rejected' });
   }
 
+  const freshMatch = mutated.state;
   const freshPlayer = freshMatch.players[slot];
-  if (freshPlayer.solvedProblems.length !== curIdx) {
-    return socket.emit('match:error', { message: 'Problem already solved' });
-  }
-
-  const nowMs = Date.now();
-  const startMs = freshMatch.startedAt.getTime();
-  const prevSolveOffset =
-    freshPlayer.solvedProblems.length > 0
-      ? freshPlayer.solvedProblems[freshPlayer.solvedProblems.length - 1].solvedAtMs
-      : 0;
-  const problemSolveTimeMs = Math.max(0, nowMs - (startMs + prevSolveOffset));
-
-  if (freshMatch.isRated) {
-    const userEvents = (freshMatch.antiCheatEvents || []).filter(
-      (e) => String(e.user) === userId
-    );
-    const { suspicionScore, suspicionReasons } = computeSubmissionSuspicion({
-      difficulty: problem.difficulty,
-      solveTimeMs: problemSolveTimeMs,
-      userEvents,
-      nowMs,
-    });
-
-    freshMatch.submissions.push({
-      user: socket.user._id,
-      slot,
-      problem: problem._id,
-      language,
-      code,
-      passed: execution.passed,
-      solveTimeMs: problemSolveTimeMs,
-      suspicionScore,
-      suspicionReasons,
-    });
-  }
-
   const rawFailure = execution.cases.find((c) => c.hasExpected && c.status !== 'passed') || null;
   const firstFailure = rawFailure
     ? rawFailure.isHidden
@@ -925,52 +1029,9 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
       : rawFailure
     : null;
 
-  const orderedProblems = await fetchOrderedProblemMeta(freshMatch.problems);
-
   let nextProblem = null;
-  let solvedAll = false;
-  let solveProgression = { xpEarned: 0, newBadges: [] };
-  let isFirstBloodNow = false;
-
-  if (execution.passed) {
-    const solvedAtMs = Math.max(0, nowMs - startMs);
-    freshPlayer.solvedProblems.push({ problem: problem._id, solvedAtMs });
-    freshPlayer.score += problem.points;
-
-    if (freshMatch.firstBloodSlot === null || freshMatch.firstBloodSlot === undefined) {
-      freshMatch.firstBloodSlot = slot;
-      isFirstBloodNow = true;
-    }
-
-    const oppSlot = slot === 0 ? 1 : 0;
-    const oppPlayer = freshMatch.players[oppSlot];
-    const oppDeficit = freshPlayer.score - (oppPlayer.score || 0);
-    if (oppDeficit > (oppPlayer.maxDeficit || 0)) {
-      oppPlayer.maxDeficit = oppDeficit;
-    }
-
-    solveProgression = await recordSolveProgression({
-      userId: socket.user._id,
-      problem,
-      isMatch: true,
-      solveTimeMs: problemSolveTimeMs,
-    });
-    freshPlayer.xpEarned = (freshPlayer.xpEarned || 0) + solveProgression.xpEarned;
-    freshPlayer.newBadges = [
-      ...new Set([...(freshPlayer.newBadges || []), ...solveProgression.newBadges]),
-    ];
-
-    await freshMatch.save();
-
-    const nextIdx = freshPlayer.solvedProblems.length;
-    if (nextIdx < orderedProblems.length) {
-      nextProblem = await fetchSingleSanitizedProblem(orderedProblems[nextIdx]._id);
-    } else {
-      solvedAll = true;
-    }
-  } else {
-    freshPlayer.wrongSubmissions += 1;
-    await freshMatch.save();
+  if (execution.passed && nextIdxAfter < orderedProblems.length) {
+    nextProblem = await fetchSingleSanitizedProblem(orderedProblems[nextIdxAfter]._id);
   }
 
   recordProblemAttempt({
@@ -986,7 +1047,7 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
     runtimeMs: execution.runtimeMs,
   });
 
-  await syncLiveStateToRedis(freshMatch);
+  await syncLiveStateToRedis({ ...freshMatch, _id: freshMatch.matchId });
 
   socket.emit('match:submit_result', {
     mode: 'submit',
@@ -1004,15 +1065,15 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
     nextProblem,
     firstBloodSlot: freshMatch.firstBloodSlot ?? null,
     isFirstBloodNow,
-    xpEarned: solveProgression.xpEarned,
-    newBadges: solveProgression.newBadges,
+    xpEarned: 0,
+    newBadges: [],
     players: formatPlayersSummary(freshMatch, orderedProblems),
   });
 
   const opponent = freshMatch.players[slot === 0 ? 1 : 0];
   if (ioInstance && opponent?.user) {
     ioInstance.to(`user:${opponent.user}`).emit('match:opponent_progress', {
-      matchId: String(freshMatch._id),
+      matchId: String(freshMatch.matchId),
       players: formatPlayersSummary(freshMatch, orderedProblems),
       firstBloodSlot: freshMatch.firstBloodSlot ?? null,
       solved: execution.passed,
@@ -1023,7 +1084,7 @@ export async function handleMatchSubmit({ socket, matchId, language, code }) {
   }
 
   if (solvedAll) {
-    await finishMatch(freshMatch._id, slot, 'all-solved');
+    await finishMatch(freshMatch.matchId, slot, 'all-solved');
   }
 }
 
@@ -1121,12 +1182,21 @@ export async function voidMatchDueToJudgeOutage(matchId, reason = 'judge-outage'
     );
     if (!existing) return null;
 
+    clearAllTimersForMatch(id);
+    const { state: liveState, antiCheatEvents: batchedAc } = await consumeLiveMatchForFlush(id);
+    await clearLiveStateFromRedis(id);
+
+    if (liveState && validateLiveMatchState(liveState, existing)) {
+      existing.players = liveState.players;
+      existing.firstBloodSlot = liveState.firstBloodSlot ?? existing.firstBloodSlot;
+      if (liveState.submissions?.length) existing.submissions = liveState.submissions;
+    }
+    if (batchedAc?.length) {
+      existing.antiCheatEvents = batchedAc;
+    }
     existing.players[0].ratingAfter = existing.players[0].ratingBefore;
     existing.players[1].ratingAfter = existing.players[1].ratingBefore;
     await existing.save();
-
-    clearAllTimersForMatch(id);
-    await clearLiveStateFromRedis(id);
 
     const orderedProblems = await fetchOrderedProblemMeta(existing.problems);
     const payload = buildResultPayload(existing, orderedProblems);
@@ -1180,6 +1250,17 @@ export async function recoverActiveMatchesOnBoot() {
         continue;
       }
 
+      const existingLive = await getLiveMatchState(id);
+      if (!validateLiveMatchState(existingLive, m)) {
+        logger.warn(
+          { matchId: id, hasLive: Boolean(existingLive) },
+          'Missing or partial Redis live match state on boot; voiding safely with no rating change'
+        );
+        await voidMatchDueToJudgeOutage(id, 'server-restart');
+        voided += 1;
+        continue;
+      }
+
       const endsMs = m.endsAt ? m.endsAt.getTime() : 0;
       const remainingMs = endsMs - Date.now();
       if (remainingMs <= 0) {
@@ -1191,6 +1272,7 @@ export async function recoverActiveMatchesOnBoot() {
             logger.error({ err: err.message, matchId: id }, 'Recovered match timeout error')
           );
         }, remainingMs);
+        timer.unref?.();
         endMatchTimers.set(id, timer);
         await syncLiveStateToRedis(m);
         recovered += 1;

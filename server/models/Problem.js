@@ -231,7 +231,7 @@ const problemSchema = new mongoose.Schema(
   }
 );
 
-problemSchema.index({ rating: 1 });
+// Trim redundant standalone rating index (covered by isActive_1_rating_1, difficulty_1_rating_1, class_1_rating_1)
 problemSchema.index({ difficulty: 1, rating: 1 });
 problemSchema.index({ class: 1, rating: 1 });
 problemSchema.index({ topics: 1 });

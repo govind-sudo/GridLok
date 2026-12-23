@@ -1,5 +1,9 @@
 import mongoose from 'mongoose';
-import bcrypt from 'bcryptjs';
+import {
+  boundedBcryptCompare,
+  boundedBcryptHash,
+  getTargetBcryptCost,
+} from '../services/bcryptPool.js';
 
 const preferencesSchema = new mongoose.Schema(
   {
@@ -226,12 +230,11 @@ userSchema.index({ 'dailyStreak.current': -1, 'dailyStreak.best': -1 });
 
 userSchema.pre('save', async function () {
   if (!this.isModified('password')) return;
-  const salt = await bcrypt.genSalt(12);
-  this.password = await bcrypt.hash(this.password, salt);
+  this.password = await boundedBcryptHash(this.password, getTargetBcryptCost());
 });
 
 userSchema.methods.comparePassword = function (candidatePassword) {
-  return bcrypt.compare(candidatePassword, this.password);
+  return boundedBcryptCompare(candidatePassword, this.password);
 };
 
 const User = mongoose.model('User', userSchema);

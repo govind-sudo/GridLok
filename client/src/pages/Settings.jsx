@@ -410,6 +410,33 @@ export default function Settings() {
       <AngularCard innerClassName="space-y-6 p-6">
         <SectionHeader kicker="Account Security" title="Credentials, Verification & Privacy" accentColor="#f43f5e" />
 
+        {!user?.emailVerified && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/10 p-4">
+            <div className="text-xs text-amber-200">
+              <strong className="font-hud uppercase text-white">Email Unverified — Ranked Queues Locked:</strong>{' '}
+              To prevent multi-accounting and keep Elo fair, verify your email ({user?.email}) before joining ranked matches or Daily Leaderboards. Practice & bot warm-up remain open.
+            </div>
+            <GlowButton
+              type="button"
+              size="sm"
+              disabled={secBusy}
+              onClick={async () => {
+                setSecBusy(true);
+                try {
+                  const { data } = await api.post('/auth/resend-verification');
+                  pushToast({ type: 'success', title: 'Verification Email Sent', message: data.message });
+                } catch (err) {
+                  pushToast({ type: 'danger', title: 'Error', message: err.response?.data?.message || 'Unable to resend verification' });
+                } finally {
+                  setSecBusy(false);
+                }
+              }}
+            >
+              Resend Verification Email
+            </GlowButton>
+          </div>
+        )}
+
         <div className="grid gap-6 md:grid-cols-2">
           <form onSubmit={handleChangePassword} className="space-y-3 rounded-lg border border-white/10 bg-panel p-4">
             <p className="font-hud text-xs font-bold uppercase text-white">Change Password</p>

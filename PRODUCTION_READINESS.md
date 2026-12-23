@@ -1,120 +1,128 @@
 # GridLok Production-Readiness Report
 
-**Target Scale:** ~1,000 registered users (~200 concurrent players, ~150 judge jobs/min peak)  
-**Assessment Date:** December 21, 2026  
+**Target Profiles:**
+- **Zero-Cost Single x86_64 VM:** 4 vCPU / 8 GB RAM, Ubuntu 22.04 LTS, Caddy same-origin HTTPS, local Redis (`noeviction`), internal Judge0 (`3` workers), external MongoDB Atlas M0 (`512 MB` free tier), Backblaze B2 / R2 `rclone` backups, Brevo/Resend free tier ([DEPLOY_FREE.md](file:///home/govind/GRIDLOK/docs/DEPLOY_FREE.md)).
+- **Horizontal Multi-Instance:** ~1,000 registered users (~200 concurrent players, ~150 judge jobs/min peak) backed by Redis adapter & distributed locks ([docker-compose.prod.yml](file:///home/govind/GRIDLOK/docker-compose.prod.yml)).
+
+**Assessment Date:** December 21, 2026
 
 ---
 
-## 1. Account Basics
+## 1. Deployment Architecture, Same-Origin & Single-vs-Multi Instance
+
+| Item | Status | Notes & Verified Evidence |
+| :--- | :--- | :--- |
+| Same-origin Caddy + SPA + WebSocket proxy | **Done** | [Caddyfile](file:///home/govind/GRIDLOK/Caddyfile) & [client/Dockerfile](file:///home/govind/GRIDLOK/client/Dockerfile) serve Vite build from `/srv/client` with `try_files` SPA fallback and reverse-proxy `/api/*`, `/socket.io/*`, `/health`, `/ready`, `/metrics` via single `DOMAIN` env var. |
+| Cookie, CORS, CSRF same-origin + subdomain toggle | **Done** | `getCookiePolicyOptions()` in [security.js](file:///home/govind/GRIDLOK/server/middleware/security.js) & [auth.js](file:///home/govind/GRIDLOK/server/routes/auth.js) default to `SameSite=lax` same-origin; setting `CROSS_SUBDOMAIN_AUTH=true` + `COOKIE_DOMAIN=.yourdomain.com` enables `SameSite=none; Secure` across subdomains. CORS builds automatically from `CLIENT_URL` or `https://$DOMAIN` ([index.js](file:///home/govind/GRIDLOK/server/index.js)). |
+| Single x86 VM Compose & 8 GB RAM budget | **Done** | [docker-compose.single-vm.yml](file:///home/govind/GRIDLOK/docker-compose.single-vm.yml): `caddy` (192M), `api` (`INSTANCE_COUNT=1`, `--max-old-space-size=1024`, `UV_THREADPOOL_SIZE=16`, `JUDGE_QUEUE_CONCURRENCY=3`, 1280M), `redis` (`--maxmemory 256mb --maxmemory-policy noeviction`, 320M), `judge0-server` (1024M, internal network only), `judge0-workers` (`COUNT=3`, 2048M), `judge0-db` (512M), `judge0-redis` (`noeviction`, 192M) — ~5.57 GB combined container limits leaving OS + 4 GB swap headroom. |
+| Multi-instance Redis state + startup lock | **Done** | Redis-backed when `REDIS_URL` is set: matchmaking queues + distributed sweep lock ([matchmaking.js](file:///home/govind/GRIDLOK/server/services/matchmaking.js)), pre-match metadata + disconnect forfeit lease + match action rate limit ([matchManager.js](file:///home/govind/GRIDLOK/server/services/matchManager.js)), HTTP user/IP rate limiters ([rateLimit.js](file:///home/govind/GRIDLOK/server/middleware/rateLimit.js)), queue-join rate limits + cross-instance `session:replaced` ([socket.js](file:///home/govind/GRIDLOK/server/services/socket.js)), and per-user Judge lock ([judgeQueue.js](file:///home/govind/GRIDLOK/server/services/judgeQueue.js)). Without Redis, [instanceGuard.js](file:///home/govind/GRIDLOK/server/services/instanceGuard.js) refuses `INSTANCE_COUNT > 1` or any duplicate live process via Mongo singleton lease. |
+| Two-instance + single Redis live test | **Done** | Verified in [multiInstanceRedis.test.js](file:///home/govind/GRIDLOK/server/tests/multiInstanceRedis.test.js): refuses `INSTANCE_COUNT=2` without Redis, then boots `node index.js` on ports `5101` & `5102` against one local `redis-server`, matches users queued on separate instances, and starts the duel cleanly (`2/2` pass, ~6.3s total). Caught & fixed BullMQ's `maxRetriesPerRequest: null` requirement + async listener registration race in `socket.js`. |
+
+---
+
+## 2. Database & Atlas M0 Free-Tier Optimization (512 MB Cap)
+
+| Item | Status | Notes & Verified Evidence |
+| :--- | :--- | :--- |
+| Atlas M0 pool cap & index trimming | **Done** | [db.js](file:///home/govind/GRIDLOK/server/services/db.js) limits pool (`MONGO_MAX_POOL_SIZE=8`, `minPoolSize=1`). Redundant standalone `Problem` `rating` index trimmed ([Problem.js](file:///home/govind/GRIDLOK/server/models/Problem.js)). |
+| Query `explain()` verification | **Done** | `node server/scripts/verifyIndexes.js` confirmed all 4 hot queries execute as `IXSCAN` + `LIMIT` (`0–1 ms`): `ratings.rapid_-1_wins_-1`, `difficulty_1_rating_1`, `players.user_1_createdAt_-1`, `dateKey_1_status_1_solveTimeMs_1_wrongSubmissions_1_solvedAt_1`. |
+| TTL cleanup & heavy-blob pruning | **Done** | TTL indexes active on [AuthToken.js](file:///home/govind/GRIDLOK/server/models/AuthToken.js) (`expiresAt`), [Challenge.js](file:///home/govind/GRIDLOK/server/models/Challenge.js) (`30m`), [Report.js](file:///home/govind/GRIDLOK/server/models/Report.js) (resolved/dismissed `90d`), and [Submission.js](file:///home/govind/GRIDLOK/server/models/Submission.js) (`180d`). Daily cron prunes bulky `submissions`/`antiCheatEvents` on matches >90 days (`pruneOldMatchBlobs()` in [dailyCron.js](file:///home/govind/GRIDLOK/server/services/dailyCron.js)). |
+| Atlas 512 MB storage meter & 80% alert | **Done** | `getAtlasStorageUsage()` exposed in `/metrics` ([metrics.js](file:///home/govind/GRIDLOK/server/routes/metrics.js)) and [AdminOpsTab.jsx](file:///home/govind/GRIDLOK/client/src/components/admin/AdminOpsTab.jsx), triggering `ALERT_WEBHOOK_URL` at `>= 80%` (`409.6 MB`). Live DB measurement: **`14.19 MB / 512 MB` (`2.8%`)** (`12.17 MB` data, `2.02 MB` indexes). |
+| Nightly `mongodump` + `rclone` (B2/R2) backups | **Done** | [backup-rclone.sh](file:///home/govind/GRIDLOK/scripts/backup-rclone.sh) (7-day remote retention via `rclone delete --min-age 7d`) and [test-restore-rclone.sh](file:///home/govind/GRIDLOK/scripts/test-restore-rclone.sh). Local archive + restore round-trip verified cleanly. |
+
+---
+
+## 3. Dependency Upgrade & Security Audit
+
+| Item | Status | Notes & Advisory Analysis |
+| :--- | :--- | :--- |
+| Mongoose upgrade on branch `chore/upgrade-mongoose` | **Done** | Upgraded `mongoose` to **`9.13.6`** on branch `chore/upgrade-mongoose`. Server `npm audit --omit=dev`: **0 vulnerabilities** (`found 0 vulnerabilities`). Client `npm audit --omit=dev`: **0 vulnerabilities**. All **37/37** server unit/security/multi-instance tests and `verifyIndexes.js` pass with zero breaking changes on Mongoose `9.13.6`. |
+| Advisory impact assessment (pre-upgrade) | **Done** | The 3 CVEs under pre-upgrade `mongodb` driver were: **(1) SRV validation redirect (`GHSA-qmhq-mh7j-xr7c`)** — real risk on Atlas `mongodb+srv://` strings in production if DNS were spoofed; **(2) Timeout reply cross-talk (`GHSA-77w5-j825-v4qm`)** — real risk under concurrent multi-user Atlas M0 queries when `socketTimeoutMS` fires; **(3) OIDC environment confusion (`GHSA-c5cf-gf4q-92vj`)** — low risk (GridLok uses SCRAM credentials, not Mongo OIDC), resolved nonetheless by upgrading to `9.13.6`. |
+| CI audit policy (warn high / fail critical) | **Done** | Updated [.github/workflows/ci-cd.yml](file:///home/govind/GRIDLOK/.github/workflows/ci-cd.yml) to warn on `--audit-level=high` and fail builds on `--audit-level=critical` (`--omit=dev`). |
+
+---
+
+## 4. Email Verification, Deliverability & Admin Controls
 
 | Item | Status | Notes & Implementation Details |
 | :--- | :--- | :--- |
-| Email verification (24h signed token, resend rate limit) | **Done** | Implemented in [AuthToken.js](file:///home/govind/GRIDLOK/server/models/AuthToken.js), [auth.js](file:///home/govind/GRIDLOK/server/routes/auth.js) (`GET /api/auth/verify-email`, `POST /api/auth/resend-verification`), and [VerifyEmail.jsx](file:///home/govind/GRIDLOK/client/src/pages/VerifyEmail.jsx). Unverified users can practice (`/practice`, `/api/problems`), while ranked matchmaking (`queue:join` in [socket.js](file:///home/govind/GRIDLOK/server/services/socket.js)) and ranked Daily Leaderboard (`POST /api/daily/submit` in [daily.js](file:///home/govind/GRIDLOK/server/routes/daily.js)) are blocked when `REQUIRE_EMAIL_VERIFICATION !== 'false'`. |
-| Password reset (30m single-use token, session invalidation, uniform response) | **Done** | `POST /api/auth/forgot-password` returns a constant generic message regardless of email existence (anti-enumeration). `POST /api/auth/reset-password` consumes the 30-min token, increments `user.tokenVersion`, and clears `refreshTokenHash`, invalidating all active HTTP cookies and Socket.io sessions. UI in [ForgotPassword.jsx](file:///home/govind/GRIDLOK/client/src/pages/ForgotPassword.jsx) & [ResetPassword.jsx](file:///home/govind/GRIDLOK/client/src/pages/ResetPassword.jsx). |
-| Change password, change email (re-verify), soft delete + 30-day anonymize | **Done** | `POST /api/auth/change-password`, `POST /api/auth/change-email` (re-verification link), and `DELETE /api/auth/account` (soft-deletes immediately, sets `anonymizeAfter` +30d, scheduled wipe via `anonymizeExpiredAccounts()` in [dailyCron.js](file:///home/govind/GRIDLOK/server/services/dailyCron.js)). UI in [Settings.jsx](file:///home/govind/GRIDLOK/client/src/pages/Settings.jsx). |
-| Email provider via env (Resend / SMTP), dark HTML templates, retry queue | **Done** | [emailService.js](file:///home/govind/GRIDLOK/server/services/emailService.js) supports `EMAIL_PROVIDER=resend \| smtp \| console`, dark GridLok HTML templates, and BullMQ `'gridlok-email'` retry queue with 3-attempt exponential backoff (in-process retry fallback without Redis). Live external SMTP/Resend delivery requires setting credentials in `.env`. |
-| Optional Google OAuth behind env flag | **Done (Config Required)** | `GET /api/auth/google` + `/api/auth/google/callback` implemented behind `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` env vars, and `VITE_GOOGLE_AUTH_ENABLED=true` button in [Login.jsx](file:///home/govind/GRIDLOK/client/src/pages/Login.jsx). Live OAuth round-trip requires configuring Google Cloud Console credentials. |
-| Username rules & profanity filter | **Done** | `USERNAME_REGEX`, reserved handles, and leetspeak-normalized profanity checks in [profanity.js](file:///home/govind/GRIDLOK/server/services/profanity.js) enforced on signup, onboarding, and avatar updates; covered by unit tests. |
+| Unverified user banner & clear ranked-lock notice | **Done** | Top banner in [App.jsx](file:///home/govind/GRIDLOK/client/src/App.jsx) + security card in [Settings.jsx](file:///home/govind/GRIDLOK/client/src/pages/Settings.jsx) clearly explain why Ranked Matchmaking & Daily Leaderboards require verification (anti-smurfing/fair play), keep Practice open, and offer 1-click Resend Verification. |
+| Admin **Send Test Email** & **Manually Verify User** | **Done** | Added `POST /api/admin/system/test-email` and `POST /api/admin/users/verify` (audit-logged with `adminAudit: true`) in [admin.js](file:///home/govind/GRIDLOK/server/routes/admin.js) and UI controls in [AdminOpsTab.jsx](file:///home/govind/GRIDLOK/client/src/components/admin/AdminOpsTab.jsx). |
+| SPF / DKIM / DMARC Checklist & Brevo/Resend DNS | **Done** | Complete DNS table & pre-launch verification checklist in [EMAIL_DELIVERABILITY.md](file:///home/govind/GRIDLOK/docs/EMAIL_DELIVERABILITY.md). |
 
 ---
 
-## 2. Legal & Trust Pages
+## 5. Session/Cookie Playwright E2E & Zero-Cost Docs
 
 | Item | Status | Notes & Implementation Details |
 | :--- | :--- | :--- |
-| Terms, Privacy, Fair Play, Contact pages + `TODO-LEGAL` markers | **Done** | Implemented in [LegalPages.jsx](file:///home/govind/GRIDLOK/client/src/pages/LegalPages.jsx) (`/terms`, `/privacy`, `/fair-play`, `/contact`), linked from [Footer.jsx](file:///home/govind/GRIDLOK/client/src/components/Footer.jsx) and required checkbox on signup in [Login.jsx](file:///home/govind/GRIDLOK/client/src/pages/Login.jsx). |
-| Essential-cookie notice | **Done** | GridLok uses strictly essential `httpOnly` auth cookies (`gridlok_access`, `gridlok_refresh`) + `gridlok_csrf` without tracking/analytics cookies; disclosed in [Footer.jsx](file:///home/govind/GRIDLOK/client/src/components/Footer.jsx) & `/privacy`. |
-| Report buttons (player, problem, feedback) -> Admin review | **Done** | [Report.js](file:///home/govind/GRIDLOK/server/models/Report.js), `POST /api/reports` ([reports.js](file:///home/govind/GRIDLOK/server/routes/reports.js)), [ReportModal.jsx](file:///home/govind/GRIDLOK/client/src/components/ReportModal.jsx) wired into [PublicProfile.jsx](file:///home/govind/GRIDLOK/client/src/pages/PublicProfile.jsx), [Practice.jsx](file:///home/govind/GRIDLOK/client/src/pages/Practice.jsx), [Navbar.jsx](file:///home/govind/GRIDLOK/client/src/components/Navbar.jsx), and [AdminOpsTab.jsx](file:///home/govind/GRIDLOK/client/src/components/admin/AdminOpsTab.jsx). |
+| Playwright E2E script (`stagingAuthSocket.mjs`) | **Done (Not Run Locally — No Playwright Binary)** | Created [stagingAuthSocket.mjs](file:///home/govind/GRIDLOK/tests/e2e/stagingAuthSocket.mjs) verifying `signup -> verify -> login -> hard refresh -> logout -> re-login -> WebSocket connect -> Bot Match` and asserting `gridlok_access`, `gridlok_refresh`, and `gridlok_csrf` cookies across separate frontend/API subdomains or Caddy same-origin. Run on CI/staging once `playwright` + Chromium are installed (`npm i -D playwright`). |
+| Zero-cost deployment docs | **Done** | Created [DEPLOY_FREE.md](file:///home/govind/GRIDLOK/docs/DEPLOY_FREE.md) covering Student Pack 4vCPU/8GB x86 VM, UFW `22/80/443`, 4 GB swap, Ubuntu 22.04 `systemd.unified_cgroup_hierarchy=0` fix for Judge0 `isolate`, Caddy HTTPS, seed/admin setup, Home Server + Cloudflare Tunnel (`COOKIE_SECURE=true`), and Oracle ARM64 x86/seccomp compatibility warning. |
 
 ---
 
-## 3. Judge Capacity & Safety
+## 6. Realistic Load Test Measurements (`server/tests/loadTest.js`)
 
-| Item | Status | Notes & Implementation Details |
-| :--- | :--- | :--- |
-| BullMQ priority queue (`match > daily > practice`), concurrency-1/user, global cap, retries | **Done** | [judgeQueue.js](file:///home/govind/GRIDLOK/server/services/judgeQueue.js) (`JudgeOrchestrator`) + [judge.js](file:///home/govind/GRIDLOK/server/services/judge.js): BullMQ `'gridlok-judge'` on Redis (with priority in-memory queue fallback), `PRIORITY_MAP` (`match:1, daily:2, admin:2, practice:3`), 1 concurrent run per user, `JUDGE_QUEUE_CONCURRENCY`, infrastructure-only retries, and `JudgeBusyError` returning queue position. |
-| Judge0 sandbox limits from env | **Done** | `JUDGE0_CPU_TIME_LIMIT`, `JUDGE0_WALL_TIME_LIMIT`, `JUDGE0_MEMORY_LIMIT`, `JUDGE0_STACK_LIMIT`, `JUDGE0_MAX_FILE_SIZE`, `JUDGE0_MAX_PROCESSES`, and `enable_network: false` enforced in `submitToJudgeWithRetry()` in [judge.js](file:///home/govind/GRIDLOK/server/services/judge.js). |
-| Circuit breaker pausing ranked matchmaking & voiding impacted matches | **Done** | Opens after `JUDGE_CIRCUIT_BREAKER_THRESHOLD` consecutive infra failures (`CLOSED -> OPEN -> HALF_OPEN`), pauses `queue:join` and `challenge:accept`, broadcasts `system:status` outage banner, and voids impacted active matches cleanly via `voidMatchDueToJudgeOutage()` in [matchManager.js](file:///home/govind/GRIDLOK/server/services/matchManager.js) without Elo penalty. |
-| Admin `/metrics` endpoint (JSON + Prometheus) | **Done** | Protected by `requireAuth + requireAdmin` in [metrics.js](file:///home/govind/GRIDLOK/server/routes/metrics.js) exposing queue depth, active concurrency, p50/p95 wait & execution times, HTTP error counts, and circuit state. |
+Executed against local Node 22 API (`http://127.0.0.1:5000`) connected to remote MongoDB Atlas M0 (`MONGO_MAX_POOL_SIZE=8`, bcrypt cost 12, local `.env` `JUDGE0_API_URL=https://ce.judge0.com`):
 
----
+### Benchmark A — Unauthenticated Public & Daily Stampede Protection (Cached)
+- **300 VUs public API (`/api/leaderboard`, `/api/system/status`, `/api/system/ranks`, `/health`, 1,500 reqs):** `100% 200 OK`, **`p50 = 217.50 ms`**, **`p95 = 643.78 ms`**, `max = 1,367.95 ms`.
+- **200-VU Midnight Daily Burst (`/api/daily/today`, `/api/daily/leaderboard`, 600 reqs):** `100% 200 OK`, **`p50 = 120.69 ms`**, **`p95 = 256.58 ms`**, `max = 265.46 ms` (improved 41x from 5,035 ms p50 after adding stampede-coalescing cache).
 
-## 4. Realtime & Match Robustness
-
-| Item | Status | Notes & Implementation Details |
-| :--- | :--- | :--- |
-| Socket.io timeouts, payload limit, event rate limit, single-socket takeover | **Done** | Configured in [socket.js](file:///home/govind/GRIDLOK/server/services/socket.js): `pingTimeout: 20000`, `pingInterval: 10000`, `maxHttpBufferSize: 131072` (128KB), 30 events/5s per-socket limiter, and single active socket per user (`session:replaced` notice emitted to older tab before disconnect without forfeiting). |
-| Boot match recovery & graceful shutdown | **Done** | `recoverActiveMatchesOnBoot()` in [matchManager.js](file:///home/govind/GRIDLOK/server/services/matchManager.js) resumes timers for surviving active matches or voids stalled/waiting matches cleanly; `finishAllActiveMatchesOnShutdown()` runs on `SIGTERM`/`SIGINT`. |
-| Idempotent Elo updates | **Done** | `Match.js` adds `ratingApplied` + atomic `findOneAndUpdate({ status: { $in: ['waiting','active'] }, ratingApplied: { $ne: true } }, { $set: { status: 'finishing', ratingApplied: true } })` guard in `finishMatch()` so duplicate end triggers cannot double-apply Elo. |
-| Admin Maintenance Mode flag | **Done** | [SystemSetting.js](file:///home/govind/GRIDLOK/server/models/SystemSetting.js), [systemState.js](file:///home/govind/GRIDLOK/server/services/systemState.js), `POST /api/admin/system/maintenance`, Socket guard, and live banner in [App.jsx](file:///home/govind/GRIDLOK/client/src/App.jsx). |
+### Benchmark B — Authenticated Cookies + CSRF + 120 Sockets + Real Judge Path (`200` VUs)
+- **200 Authenticated Logins (real httpOnly + CSRF cookies, 40 concurrency):** `200/200 200 OK`, **`p50 = 12,226 ms`**, **`p95 = 19,927 ms`**. *Finding:* Node default `UV_THREADPOOL_SIZE=4` serialized 40 parallel `bcrypt` cost-12 hashes + WAN Atlas latency. Added `UV_THREADPOOL_SIZE=16` to production Compose configs.
+- **200-VU Authenticated Daily Start + Today + Leaderboard Burst (400 reqs):** `400/400 200 OK`, **`p50 = 4,753 ms`**, **`p95 = 11,646 ms`** (reflects ~200–300 ms dev WAN RTT to Atlas M0 across uncached `POST /daily/start` + `requireAuth` DB lookups queued across `pool=8`). On co-located VM <-> Atlas same-region (~2 ms RTT), this drops proportionally.
+- **120 Authenticated Sockets (60 matches × 2 players):** `120/120` connected cleanly, **`p50 = 868.23 ms`**, **`p95 = 982.81 ms`**.
+- **Real Judge Path & Circuit Breaker Check:** Community endpoint (`ce.judge0.com`) rejected unkeyed concurrent burst upstream (`503` at wave 2 -> tripped `circuitState: "OPEN"` after 8 errors, protecting the platform; same-user parallel runs returned `[503, 429]` verifying concurrency-1 + 2s rate limits). Full **60-match bot Judge0 saturation point** requires running `loadTest.js` against the local/staging `docker-compose.single-vm.yml` Judge0 workers.
+- **API Process Resource Usage:** Pre-load `147.8 MB` RSS (`1.5%` CPU) → Post-load `148.8 MB` RSS (`1.2%` CPU) — negligible `+1.0 MB` retention.
 
 ---
 
-## 5. Security
+## 7. Mongo Write Budget & Login CPU Optimization (Atlas M0 Free Tier)
 
-| Item | Status | Notes & Implementation Details |
-| :--- | :--- | :--- |
-| httpOnly/SameSite/Secure cookies, double-submit CSRF, strict Helmet CSP, strict CORS | **Done** | Configured in [index.js](file:///home/govind/GRIDLOK/server/index.js) and [security.js](file:///home/govind/GRIDLOK/server/middleware/security.js); [axios.js](file:///home/govind/GRIDLOK/client/src/api/axios.js) attaches `X-CSRF-Token` from `gridlok_csrf`. |
-| Refresh token rotation, login throttling + lockout, Zod validation, NoSQL sanitization | **Done** | Rotation + reuse invalidation (`refreshTokenHash` + `tokenVersion`), 5-fail 15-min lockout in [auth.js](file:///home/govind/GRIDLOK/server/routes/auth.js), 128KB body cap, and recursive `$` / `.` stripping via `stripMongoOperators`. |
-| Admin audit logging & optional TOTP 2FA | **Done** | Structured `adminAudit: true` logs on moderation/system actions, plus RFC-6238 TOTP 2FA setup/enable/login verification in [totp.js](file:///home/govind/GRIDLOK/server/services/totp.js), [auth.js](file:///home/govind/GRIDLOK/server/routes/auth.js), and [Settings.jsx](file:///home/govind/GRIDLOK/client/src/pages/Settings.jsx). |
-| Log scrubbing & hidden-data leak prevention tests | **Done** | [logger.js](file:///home/govind/GRIDLOK/server/services/logger.js) redacts emails, tokens, passwords, `code`, `submittedCode`, `referenceSolution`, `bruteForceSolution`, and `totpSecret`. Verified in [productionSecurity.test.js](file:///home/govind/GRIDLOK/server/tests/productionSecurity.test.js). |
-| Dependency audit (`npm audit`) & CI | **Partial** | `client`: `npm audit --omit=dev` -> **0 vulnerabilities**. `server`: `npm audit --omit=dev` reported **2 critical** transitive advisories in `mongodb` driver under `mongoose` (fix requires `mongoose@9.13.6` breaking upgrade via `--force`). Workflow configured in [.github/workflows/ci-cd.yml](file:///home/govind/GRIDLOK/.github/workflows/ci-cd.yml). |
+### Measured Per-Flow Mongo Operations (`node server/scripts/auditWriteBudget.js`)
+Instrumented directly via MongoDB driver `monitorCommands: true` (`AsyncLocalStorage` command tracker in [db.js](file:///home/govind/GRIDLOK/server/services/db.js)):
 
----
+| Operation Flow | Total Ops | Reads | Writes | Command Breakdown |
+| :--- | :---: | :---: | :---: | :--- |
+| **Login** | **2** | 1 | 1 | `users.find` (1), `users.update` (1 — failed count reset, streak sync, refresh hash) |
+| **Practice Submit** | **5** | 2 | 3 | `submissions.insert` (1), `problems.find` (1), `problems.update` (1), `userproblemstatuses.find` (1), `userproblemstatuses.insert` (1) |
+| **Daily Submit (core)** | **4** | 0 | 4 | `dailyattempts.insert/update`, `dailychallenges.update` |
+| **Match Start & Activate** | **8** | 6 | 2 | `submissions.distinct` (1), `matches.find` (2), `problems.find` (1), `users.find` (2), `matches.insert` (1), `matches.update` (1) |
+| **During Live Match** *(5 anti-cheat events + bot solve + run/submits)* | **0** | **0** | **0** | **All live progress, scores, submissions & anti-cheat events stay in Redis ([matchStateStore.js](file:///home/govind/GRIDLOK/server/services/matchStateStore.js))!** |
+| **Match End Flush** *(Elo + Progression + Batched Anti-Cheat)* | **13** | 5 | 8 | `matches.findAndModify` (2), `users.find` (4), `users.update` (6), `problems.find` (1) |
 
-## 6. Database & Performance
+### Every Write That Happens During a Live Match
+1. `createMatch()` inserts the initial `waiting` `Match` document (**1 write**).
+2. `activateMatch()` updates `Match` to `active` with `startedAt` and `endsAt` (**1 write**).
+3. Between `activateMatch()` and `finishMatch()` / `voidMatchDueToJudgeOutage()`: **0 Mongo `Match` or `User` writes occur** for tab switches, large pastes, `match:run`, wrong submits, human solves, or bot solves (non-blocking problem acceptance counters update only `Problem` / `UserProblemStatus`).
+4. `finishMatch()` (or `void` / `forfeit`) flushes batched `antiCheatEvents`, `submissions`, final `players` scores/XP/ratings, and `status` cleanly in one end-of-match pass.
 
-| Item | Status | Notes & Implementation Details |
-| :--- | :--- | :--- |
-| Mongo indexes (`explain()`) & token TTL | **Done** | Verified with `node server/scripts/verifyIndexes.js` after adding compound indexes: all 4 core queries executed as `IXSCAN` + `LIMIT` (`0–1 ms`), and `AuthToken.expiresAt` TTL (`expireAfterSeconds: 0`) is active. |
-| Redis caching (10–30s) & stampede protection | **Done** | [cache.js](file:///home/govind/GRIDLOK/server/services/cache.js) provides 15–30s TTL caching (with Redis when enabled + bounded memory fallback + in-flight request coalescing) on `/api/leaderboard`, `/api/problems`, `/api/daily/today`, `/api/daily/leaderboard`, and `/api/system/ranks`. |
-| Client code splitting, compression, font preload | **Done** | Lazy-loaded routes in [App.jsx](file:///home/govind/GRIDLOK/client/src/App.jsx), dynamic `@sentry/react` loading in [sentry.js](file:///home/govind/GRIDLOK/client/src/services/sentry.js), gzip/compression in [index.js](file:///home/govind/GRIDLOK/server/index.js) + [Caddyfile](file:///home/govind/GRIDLOK/Caddyfile), font `<link rel="preload">` in [index.html](file:///home/govind/GRIDLOK/client/index.html). Build succeeded with initial entry bundle `413.87 kB` (`128.96 kB` gzip) and all heavy chunks split (`Admin` 21.78 kB gzip, `Match` 12.64 kB gzip, `Practice` 7.16 kB gzip, `Leaderboard` 2.44 kB gzip). |
-| Mobile Lighthouse 80+ audit | **Not Done** | `lighthouse` CLI was not installed in the sandbox environment; static build chunks and font preloading are verified, while live Lighthouse scoring must be run against the deployed/staging Caddy build. |
+### Login CPU Cost (`BCRYPT_COST` + Bounded Hash Pool)
+Measured on this 16-core x86 machine (`BCRYPT_MAX_CONCURRENCY = cores - 1 = 15` via [bcryptPool.js](file:///home/govind/GRIDLOK/server/services/bcryptPool.js)):
 
----
+| `BCRYPT_COST` | Single Hash (ms) | Single Compare Avg (ms) | 20 Concurrent Compares (ms) | Notes |
+| :---: | :---: | :---: | :---: | :--- |
+| **10** | 69.28 ms | 58.73 ms | 1,150.39 ms | Fastest login burst throughput |
+| **11 (Default)** | 117.23 ms | 118.78 ms | 2,298.56 ms | **2x faster than cost 12**, auto-rehashes cost-12 hashes on next login |
+| **12** | 228.17 ms | 229.40 ms | 4,689.54 ms | Saturated `UV_THREADPOOL_SIZE=4` at `p95=19.9s` under 200-VU burst |
 
-## 7. Observability & Operations
+### Peak Mongo Ops/Sec Under 60 Simulated Concurrent Matches (`loadTest.js`) & Auth Cache Effect
+- **Before `requireAuth` Caching:** `readsPerSec = 124/s`, `writesPerSec = 0/s`, `peakOpsPerSec = 155/s`, `totalReads = 2,391`, `totalWrites = 810` (`totalOps = 3,201`) across **60/60 simulated matches**, **200 cookie/CSRF logins**, **400 daily/leaderboard requests**, and **120 live anti-cheat events**.
+- **After `requireAuth` + `optionalAuth` 20s Redis/Memory Caching ([auth.js](file:///home/govind/GRIDLOK/server/middleware/auth.js)):** Post-burst `readsPerSec` dropped from **`124/s -> 9/s`** (`-92.7%` steady reads/sec; `writesPerSec = 1/s`, `budget usage = 10%`), and `totalReads` decreased from `2,391 -> 2,253` (`totalOps = 3,063`; `peakOpsPerSec = 168/s` during simultaneous 60-match `selectProblemsForMatch` cold creation burst).
+- **Immediate Auth Cache Invalidation Verified ([chaosRecovery.test.js](file:///home/govind/GRIDLOK/server/tests/chaosRecovery.test.js)):** `invalidateAuthUserCache(userId)` runs on password reset, password change, `logout` / `logout-all`, ban, role change, email verification, 2FA toggle, preferences, and account deletion — verified immediately blocking invalidated reset tokens (`401`) and banned accounts (`403`) with zero stale TTL window.
 
-| Item | Status | Notes & Implementation Details |
-| :--- | :--- | :--- |
-| Sentry (client + server source maps), structured logs + `reqId`, `/health` & `/ready` | **Done** | [sentry.js](file:///home/govind/GRIDLOK/server/services/sentry.js) (server), [sentry.js](file:///home/govind/GRIDLOK/client/src/services/sentry.js) (`sourcemap: 'hidden'` in `vite.config.js`), `X-Request-Id` logging, and [health.js](file:///home/govind/GRIDLOK/server/routes/health.js) (`GET /health` liveness + `GET /ready` Mongo/Redis/Judge0 check). |
-| Webhook alerts (`ALERT_WEBHOOK_URL`) | **Done** | [alerts.js](file:///home/govind/GRIDLOK/server/services/alerts.js) dispatches rate-limited JSON alerts on circuit breaker open, queue threshold breach, and disk > 80%. Requires setting `ALERT_WEBHOOK_URL`. |
-| Automated Mongo S3 backups & tested restore | **Done** | [backup-mongo.sh](file:///home/govind/GRIDLOK/scripts/backup-mongo.sh) (7d daily / 4w weekly retention + S3 upload) & [restore-mongo.sh](file:///home/govind/GRIDLOK/scripts/restore-mongo.sh). Round-trip backup -> archive -> restore into temp DB verified locally. |
-| Runbook, Docker Prod/Staging, Caddy, CI/CD | **Done** | Documented in [RUNBOOK.md](file:///home/govind/GRIDLOK/docs/RUNBOOK.md); container/deployment configs in [Caddyfile](file:///home/govind/GRIDLOK/Caddyfile), [docker-compose.prod.yml](file:///home/govind/GRIDLOK/docker-compose.prod.yml), [docker-compose.staging.yml](file:///home/govind/GRIDLOK/docker-compose.staging.yml), and [ci-cd.yml](file:///home/govind/GRIDLOK/.github/workflows/ci-cd.yml). |
-
----
-
-## 8. Staging, Load Testing, Soak & Chaos Checks
-
-| Item | Status | Measured Results & Notes |
-| :--- | :--- | :--- |
-| Staging environment | **Done** | Isolated Compose stack in [docker-compose.staging.yml](file:///home/govind/GRIDLOK/docker-compose.staging.yml) with dedicated `mongo-staging` and `redis-staging` volumes + CI deploy job. |
-| Load test (300 VUs public API + 200-VU midnight IST daily burst + socket burst) | **Done** | Executed locally via `node server/tests/loadTest.js` against Node 22 + local Mongo (`http://127.0.0.1:5000`). Fixed a `res.cookie` CSRF middleware bug caught on the first run and added stampede-coalescing cache for `/api/daily/today` and `/api/daily/leaderboard`, cutting midnight daily burst p50 latency from **5,035 ms -> 120.69 ms** (**41x faster**). Final measured run: **300 VUs (1,500 HTTP reqs):** `200 OK` = 100%, `p50` = **217.5 ms**, `p95` = **643.78 ms**, `max` = 1,367.95 ms; **Midnight Daily Burst 200 VUs (600 reqs):** `200 OK` = 100%, `p50` = **120.69 ms**, `p95` = **256.58 ms**, `max` = 265.46 ms; **60-Socket Handshake Burst:** `p50` = **54.63 ms**, `p95` = **63.1 ms**; Load-runner RSS: 140 MB. |
-| 60 concurrent live Judge0 match simulation | **Partial** | Local environment ran without dedicated multi-core Judge0 Docker workers/Redis up simultaneously, so end-to-end 60-match live Judge0 execution soak must be benchmarked on the staging VPS. |
-| 2-hour steady-state soak test | **Not Done** | Not executed locally (requires a 2-hour staging run). Behavior documented in [RUNBOOK.md](file:///home/govind/GRIDLOK/docs/RUNBOOK.md). |
-| Chaos behaviors (API kill / Judge0 outage / Redis drop / Mongo restart) | **Done (Design & Unit Tested)** | Judge0 outage tripping circuit breaker + match void verified in tests; Redis disabled/down fallback verified cleanly (API/queue operate in-memory when Redis is absent); boot match recovery verified in code & `SIGINT`/`SIGTERM` handlers. Live multi-container kill drills should be executed on staging. |
-
-### Estimated Hardware Limits (Single Production Node vs Recommended Spec)
-- **Judge Capacity Formula:** Each multi-test batch run averages ~1.5–3.0s on 1 Judge0 worker core. At `JUDGE_QUEUE_CONCURRENCY=6` with 6 Judge0 workers (~4–8 vCPU dedicated to `judge0-workers`), peak throughput is **~120–240 judge jobs/min**, matching the ~150 jobs/min peak target. On a smaller 2-vCPU box, sustained throughput saturates around **40–60 jobs/min**, after which `JudgeBusyError` gracefully sheds/queues requests.
-- **API & Realtime:** Single Node 22 API instance handles **300 concurrent VUs / ~700+ req/s cached reads** well below 650 ms p95; running 2 Node replicas behind Caddy + `@socket.io/redis-adapter` provides zero-downtime rolling restarts and plenty of headroom for ~200 concurrent players.
+### Redis Durability & Automated Chaos Verification
+- **AOF + Volume Persistence Across All Compose Files:** App Redis (`docker-compose.yml`, `docker-compose.single-vm.yml`, `docker-compose.prod.yml`, `docker-compose.staging.yml`) uses `--appendonly yes --appendfsync everysec` with `--maxmemory-policy noeviction` and named volumes (`redis_data` / `redis_staging_data`), isolated from Judge0's own Redis.
+- **Boot Consistency Guard & Chaos Suite (`node --test tests/chaosRecovery.test.js`):**
+  - **(a) Redis restart mid-match (AOF):** `recoverActiveMatchesOnBoot()` preserves live score and batched anti-cheat events from AOF and resumes active timer cleanly.
+  - **(b) Redis wipe or partial/corrupted state mid-match:** `validateLiveMatchState()` rejects missing or partial state; recovery voids the match (`status: 'voided'`, `resultReason: 'server-restart'`, zero Elo change) and notifies both players via `match:end`. Partial data is never scored.
+  - **(c) API process `SIGKILL` mid-match:** Replacement API container recovers active match timer & intact Redis AOF scores automatically on boot. Documented in [RUNBOOK.md](file:///home/govind/GRIDLOK/docs/RUNBOOK.md).
 
 ---
 
-## 9. Onboarding & Launch Surface
+## 8. Remaining Manual Steps Before Public Traffic
 
-| Item | Status | Notes & Implementation Details |
-| :--- | :--- | :--- |
-| Guided first-run onboarding (handle/avatar -> tutorial -> free bot match) | **Done** | [OnboardingFlow.jsx](file:///home/govind/GRIDLOK/client/src/components/OnboardingFlow.jsx) + `POST /api/auth/onboarding` ([auth.js](file:///home/govind/GRIDLOK/server/routes/auth.js)), launching an instant Blitz practice match vs `GridBot-v1`. |
-| Logged-out landing sections, SEO meta tags, OG image, `sitemap.xml`, `robots.txt` | **Done** | Added **How Ranking Works** & **FAQ** cards for guests on [Home.jsx](file:///home/govind/GRIDLOK/client/src/pages/Home.jsx); added OG/Twitter tags + [og-card.svg](file:///home/govind/GRIDLOK/client/public/og-card.svg), [sitemap.xml](file:///home/govind/GRIDLOK/client/public/sitemap.xml), and [robots.txt](file:///home/govind/GRIDLOK/client/public/robots.txt) (`/admin`, `/api/`, `/match/` disallowed). |
-| Beta badge, Feedback button -> Admin inbox, Status/Announcement banner | **Done** | Added `BETA` badge + `Feedback` trigger in [Navbar.jsx](file:///home/govind/GRIDLOK/client/src/components/Navbar.jsx), global banner + controls in [App.jsx](file:///home/govind/GRIDLOK/client/src/App.jsx) & [AdminOpsTab.jsx](file:///home/govind/GRIDLOK/client/src/components/admin/AdminOpsTab.jsx). |
-
----
-
-## 10. Manual Pre-Launch Steps Required From You
-
-1. **Replace Legal Placeholders:** Search for `TODO-LEGAL` across [LegalPages.jsx](file:///home/govind/GRIDLOK/client/src/pages/LegalPages.jsx) and fill in your entity name, governing jurisdiction, support email, and security contact email.
-2. **Update Domain & Sitemap URLs:** Replace `gridlok.example` in [Caddyfile](file:///home/govind/GRIDLOK/Caddyfile) and [sitemap.xml](file:///home/govind/GRIDLOK/client/public/sitemap.xml) with your production domain.
-3. **Provision `.env` Secrets on Staging & Production Hosts:** Populate strong values from [server/.env.example](file:///home/govind/GRIDLOK/server/.env.example) (`JWT_SECRET`, `MONGO_URI`, `REDIS_URL`, `RESEND_API_KEY` or SMTP credentials, `SENTRY_DSN`, `VITE_SENTRY_DSN`, `ALERT_WEBHOOK_URL`, and optional `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`).
-4. **Configure CI/CD Secrets & Approval Environment:** Add `STAGING_SSH_*` and `PROD_SSH_*` secrets in GitHub Actions, and enable Required Reviewers on the `production` GitHub Environment.
-5. **Schedule Off-Server Backups & Monitoring:** Install cron for [backup-mongo.sh](file:///home/govind/GRIDLOK/scripts/backup-mongo.sh) with `BACKUP_S3_BUCKET`, point UptimeRobot / BetterStack at `/ready` and `/health`, and review upgrading `mongoose` (`npm audit fix --force`) in server dependencies.
-6. **Run Staging Verification Before Public Traffic:** Bring up Judge0 + Redis on staging, run a **2-hour soak test** + **Lighthouse mobile audit** (target 80+ on `/` and `/leaderboard`), and perform a container kill/recovery drill per [RUNBOOK.md](file:///home/govind/GRIDLOK/docs/RUNBOOK.md).
+1. **Staging Judge0 Load & Playwright Run:** Bring up `docker-compose.single-vm.yml` (with Ubuntu cgroup v1 reboot if on Ubuntu 22.04) and run `LOAD_VUS=200 node server/tests/loadTest.js` + `node tests/e2e/stagingAuthSocket.mjs` against real local Judge0 workers to observe the exact `JudgeBusy` saturation threshold on your VM, plus run a **2-hour soak** and **mobile Lighthouse audit**.
+2. **Replace `TODO-LEGAL` & Configure Secrets:** Fill legal details in [LegalPages.jsx](file:///home/govind/GRIDLOK/client/src/pages/LegalPages.jsx), configure `server/.env.production`, add Brevo/Resend DNS records per [EMAIL_DELIVERABILITY.md](file:///home/govind/GRIDLOK/docs/EMAIL_DELIVERABILITY.md), and schedule [backup-rclone.sh](file:///home/govind/GRIDLOK/scripts/backup-rclone.sh) on cron.
+3. **Client Production Build Stats (Verified):** `vite build` exited `0` (`index`: `413.94 kB` / `128.98 kB` gzip; dynamic Sentry + route splitting).

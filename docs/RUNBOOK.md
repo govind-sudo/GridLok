@@ -98,3 +98,30 @@ Sending `SIGTERM` triggers `shutdown('SIGTERM')` in `server/index.js`: stops mat
 4. Tail JSON logs (`docker compose -f docker-compose.prod.yml logs -f server`) filtering by `reqId`.
 5. Post status update via `/admin` → **Global Status Banner**.
 6. After resolution, disable Maintenance Mode, document root cause, and void any broken matches if needed.
+
+---
+
+## 8. Redis Durability & Chaos Recovery Drills
+
+All app Compose stacks (`docker-compose.yml`, `docker-compose.single-vm.yml`, `docker-compose.prod.yml`, `docker-compose.staging.yml`) configure app Redis separately from Judge0 Redis with:
+- `--appendonly yes --appendfsync everysec`
+- `--maxmemory 256mb` (or `512mb`) + `--maxmemory-policy noeviction`
+- Named volume (`redis_data:/data` or `redis_staging_data:/data`)
+
+### Automated Drill Suite (`node --test tests/chaosRecovery.test.js`)
+1. **Redis Restart Mid-Match (AOF):** Restarting app Redis while an active match is running preserves `gridlok:match:live:<id>` and anti-cheat list keys from AOF. Calling `recoverActiveMatchesOnBoot()` resumes timers without losing live progress.
+2. **Redis Wipe / Partial State Mid-Match:** Flushing Redis or corrupting live state triggers `validateLiveMatchState(liveState, dbMatch) === false`. Boot recovery voids the affected match cleanly (`status: 'voided'`, `resultReason: 'server-restart'`, zero Elo change) and emits `match:end` to both players. Partial live state is never scored.
+3. **API Process Kill Mid-Match (`SIGKILL`):** Killing the API process unexpectedly leaves active match state intact in Mongo + Redis AOF. The replacement API container automatically runs `recoverActiveMatchesOnBoot()` on startup, resuming surviving active matches and timers seamlessly.
+
+### Live Container Drill Commands (Staging)
+```bash
+# (a) Redis restart mid-match
+docker compose -f docker-compose.single-vm.yml restart redis
+
+# (b) API kill mid-match
+docker compose -f docker-compose.single-vm.yml kill -s SIGKILL api && docker compose -f docker-compose.single-vm.yml up -d api
+
+# (c) Simulated Redis wipe (verifies clean match void on API restart)
+docker compose -f docker-compose.single-vm.yml exec redis redis-cli FLUSHALL && docker compose -f docker-compose.single-vm.yml restart api
+```
+

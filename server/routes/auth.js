@@ -10,13 +10,18 @@ import {
   getTierIndex,
   TIER_ORDER,
 } from '../../config/ranks.js';
-import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import { invalidateAuthUserCache, requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createIpRateLimit, createUserRateLimit } from '../middleware/rateLimit.js';
-import { issueCsrfCookie } from '../middleware/security.js';
+import { getCookiePolicyOptions, issueCsrfCookie } from '../middleware/security.js';
 import { validateBody } from '../middleware/validate.js';
 import AuthToken from '../models/AuthToken.js';
 import User from '../models/User.js';
 import { sendTemplatedEmail } from '../services/emailService.js';
+import {
+  AuthBusyError,
+  getBcryptCostFromHash,
+  getTargetBcryptCost,
+} from '../services/bcryptPool.js';
 import { logger } from '../services/logger.js';
 import { validateAvatarDisplayName, validateUsernameRules } from '../services/profanity.js';
 import { syncDailyLoginAndMissions } from '../services/progression.js';
@@ -88,12 +93,10 @@ function signRefreshToken(userId, tokenVersion = 0, totpVerified = false) {
 }
 
 function setAuthCookies(res, accessToken, refreshToken) {
-  const isProd = process.env.NODE_ENV === 'production';
+  const policy = getCookiePolicyOptions();
   const baseOpts = {
+    ...policy,
     httpOnly: true,
-    sameSite: 'lax',
-    secure: isProd,
-    path: '/',
   };
 
   res.cookie('gridlok_access', accessToken, {
@@ -108,9 +111,14 @@ function setAuthCookies(res, accessToken, refreshToken) {
 }
 
 function clearAuthCookies(res) {
-  res.clearCookie('gridlok_access', { path: '/' });
-  res.clearCookie('gridlok_refresh', { path: '/' });
-  res.clearCookie('gridlok_csrf', { path: '/' });
+  const policy = getCookiePolicyOptions();
+  const clearOpts = {
+    path: policy.path,
+    ...(policy.domain ? { domain: policy.domain } : {}),
+  };
+  res.clearCookie('gridlok_access', clearOpts);
+  res.clearCookie('gridlok_refresh', clearOpts);
+  res.clearCookie('gridlok_csrf', clearOpts);
 }
 
 function isConfiguredAdminEmail(email) {
@@ -324,6 +332,13 @@ router.post('/login', authIpLimiter, validateBody(loginSchema), async (req, res)
       return res.status(401).json({ message: 'Invalid credentials' });
     }
 
+    // Auto-rehash stored bcrypt hash on next login if BCRYPT_COST changed
+    const currentHashCost = getBcryptCostFromHash(user.password);
+    const targetCost = getTargetBcryptCost();
+    if (currentHashCost !== null && currentHashCost !== targetCost) {
+      user.password = password;
+    }
+
     // Check Admin 2FA TOTP when enabled
     let totpVerified = false;
     if (user.role === 'admin' && user.totpEnabled) {
@@ -359,6 +374,9 @@ router.post('/login', authIpLimiter, validateBody(loginSchema), async (req, res)
     setAuthCookies(res, accessToken, refreshToken);
     return res.status(200).json({ user: formatUser(user, conqRank) });
   } catch (error) {
+    if (error instanceof AuthBusyError) {
+      return res.status(503).json({ message: error.message, busy: true });
+    }
     logger.error({ err: error.message }, 'Login error');
     return res.status(500).json({ message: 'Failed to sign in' });
   }
@@ -402,6 +420,7 @@ router.post('/verify-email', authIpLimiter, async (req, res) => {
 
     user.emailVerified = true;
     await user.save();
+    await invalidateAuthUserCache(user._id);
 
     tokenDoc.usedAt = new Date();
     await tokenDoc.save();
@@ -513,6 +532,7 @@ router.post(
       user.failedLoginAttempts = 0;
       user.lockUntil = null;
       await user.save();
+      await invalidateAuthUserCache(user._id);
 
       tokenDoc.usedAt = new Date();
       await tokenDoc.save();
@@ -554,6 +574,7 @@ router.post(
       const refreshToken = signRefreshToken(user._id, user.tokenVersion, Boolean(req.authClaims?.totpVerified));
       user.refreshTokenHash = sha256(refreshToken);
       await user.save();
+      await invalidateAuthUserCache(user._id);
 
       setAuthCookies(res, accessToken, refreshToken);
       return res.status(200).json({ ok: true, message: 'Password updated and other sessions invalidated.' });
@@ -636,6 +657,7 @@ router.delete('/account', requireAuth, async (req, res) => {
     user.notifications = [];
     user.tokenVersion = (user.tokenVersion || 0) + 1;
     await user.save();
+    await invalidateAuthUserCache(user._id);
 
     await AuthToken.deleteMany({ user: user._id });
     clearAuthCookies(res);
@@ -687,6 +709,7 @@ router.post('/refresh', authIpLimiter, async (req, res) => {
       user.tokenVersion = (user.tokenVersion || 0) + 1;
       user.refreshTokenHash = '';
       await user.save();
+      await invalidateAuthUserCache(user._id);
       clearAuthCookies(res);
       return res.status(401).json({ message: 'Refresh token rotated or reused; please log in again' });
     }
@@ -717,6 +740,7 @@ router.post('/logout', async (req, res) => {
     if (token) {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       await User.updateOne({ _id: decoded.id }, { $set: { refreshTokenHash: '' } });
+      await invalidateAuthUserCache(decoded.id);
     }
   } catch {
     // Ignore expired token on logout
@@ -725,15 +749,36 @@ router.post('/logout', async (req, res) => {
   return res.status(200).json({ ok: true });
 });
 
-router.get('/me', requireAuth, async (req, res) => {
-  if (req.user.role !== 'admin' && isConfiguredAdminEmail(req.user.email)) {
-    req.user.role = 'admin';
-    await req.user.save();
+router.post('/logout-all', requireAuth, async (req, res) => {
+  try {
+    await User.updateOne(
+      { _id: req.user._id },
+      { $inc: { tokenVersion: 1 }, $set: { refreshTokenHash: '' } }
+    );
+    await invalidateAuthUserCache(req.user._id);
+  } catch (err) {
+    logger.warn({ err: err.message }, 'Logout-all error');
   }
-  await syncDailyLoginAndMissions(req.user);
-  const conqRank = await computeConquerorRankForUser(req.user);
+  clearAuthCookies(res);
+  return res.status(200).json({ ok: true, message: 'All active sessions invalidated.' });
+});
+
+router.get('/me', requireAuth, async (req, res) => {
+  const userDoc = await User.findById(req.user._id).select('-password');
+  if (!userDoc) return res.status(401).json({ message: 'User not found' });
+  let dirtyRole = false;
+  if (userDoc.role !== 'admin' && isConfiguredAdminEmail(userDoc.email)) {
+    userDoc.role = 'admin';
+    await userDoc.save();
+    dirtyRole = true;
+  }
+  await syncDailyLoginAndMissions(userDoc);
+  if (dirtyRole) {
+    await invalidateAuthUserCache(userDoc._id);
+  }
+  const conqRank = await computeConquerorRankForUser(userDoc);
   issueCsrfCookie(res);
-  return res.status(200).json({ user: formatUser(req.user, conqRank) });
+  return res.status(200).json({ user: formatUser(userDoc, conqRank) });
 });
 
 router.post(
@@ -747,25 +792,28 @@ router.post(
   ),
   async (req, res) => {
     try {
+      const userDoc = await User.findById(req.user._id).select('-password');
+      if (!userDoc) return res.status(404).json({ message: 'User not found' });
       const { username, avatarId } = req.body;
-      if (username && username !== req.user.username) {
+      if (username && username !== userDoc.username) {
         const handleErr = validateUsernameRules(username);
         if (handleErr) return res.status(400).json({ message: handleErr });
-        const taken = await User.findOne({ username, _id: { $ne: req.user._id }, deletedAt: null })
+        const taken = await User.findOne({ username, _id: { $ne: userDoc._id }, deletedAt: null })
           .select('_id')
           .lean();
         if (taken) return res.status(409).json({ message: 'Username is already taken' });
-        req.user.username = username;
+        userDoc.username = username;
       }
       if (avatarId) {
         const profErr = validateAvatarDisplayName(avatarId);
         if (profErr) return res.status(400).json({ message: profErr });
-        req.user.avatarId = avatarId;
+        userDoc.avatarId = avatarId;
       }
-      req.user.onboardingCompleted = true;
-      await req.user.save();
-      const conqRank = await computeConquerorRankForUser(req.user);
-      return res.status(200).json({ user: formatUser(req.user, conqRank) });
+      userDoc.onboardingCompleted = true;
+      await userDoc.save();
+      await invalidateAuthUserCache(userDoc._id);
+      const conqRank = await computeConquerorRankForUser(userDoc);
+      return res.status(200).json({ user: formatUser(userDoc, conqRank) });
     } catch (error) {
       logger.error({ err: error.message }, 'Onboarding save error');
       return res.status(500).json({ message: 'Failed to save onboarding loadout' });
@@ -832,6 +880,7 @@ router.patch('/preferences', requireAuth, validateBody(preferencesSchema), async
       { $set: updates },
       { new: true }
     ).select('-password');
+    await invalidateAuthUserCache(req.user._id);
 
     return res.status(200).json({ user: formatUser(updated, conqRank) });
   } catch (error) {
@@ -957,6 +1006,7 @@ router.post(
       const refreshToken = signRefreshToken(user._id, user.tokenVersion || 0, true);
       user.refreshTokenHash = sha256(refreshToken);
       await user.save();
+      await invalidateAuthUserCache(user._id);
       setAuthCookies(res, accessToken, refreshToken);
       return res.status(200).json({ ok: true, totpEnabled: true });
     } catch {
@@ -971,6 +1021,7 @@ router.post('/2fa/disable', requireAuth, requireAdmin, async (req, res) => {
       { _id: req.user._id },
       { $set: { totpEnabled: false, totpSecret: '' } }
     );
+    await invalidateAuthUserCache(req.user._id);
     return res.status(200).json({ ok: true, totpEnabled: false });
   } catch {
     return res.status(500).json({ message: 'Failed to disable 2FA' });

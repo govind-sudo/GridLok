@@ -24,6 +24,19 @@ import {
   getMemoryEmailOutbox,
   sendTemplatedEmail,
 } from '../services/emailService.js';
+import {
+  bcryptPool,
+  getBcryptCostFromHash,
+  getTargetBcryptCost,
+} from '../services/bcryptPool.js';
+import { getMongoOpsMetrics } from '../services/db.js';
+import {
+  appendLiveAntiCheatEvent,
+  consumeLiveMatchForFlush,
+  getLiveAntiCheatEvents,
+  initLiveMatchState,
+  mutateLiveMatchState,
+} from '../services/matchStateStore.js';
 
 const SECRET_PROBLEM = {
   _id: '65f000000000000000000001',
@@ -224,4 +237,43 @@ test('Judge queue: priorities (match > daily > practice), concurrency-1/user, an
   // Reset breaker state for clean subsequent runs
   judgeOrchestrator.consecutiveFailures = 0;
   judgeOrchestrator.circuitState = 'CLOSED';
+});
+
+test('Login CPU tuning & Redis/memory live match anti-cheat batching', async () => {
+  assert.equal(getTargetBcryptCost(), Number(process.env.BCRYPT_COST || 11));
+  assert.equal(getBcryptCostFromHash('$2b$12$abcdefghijabcdefghijau123456789012345678901234567890'), 12);
+  assert.ok(bcryptPool.maxConcurrency >= 1);
+
+  const ops = getMongoOpsMetrics();
+  assert.equal(typeof ops.opsPerSec, 'number');
+  assert.equal(ops.budgetPerSec, Number(process.env.OPS_BUDGET || 100));
+
+  const fakeMatch = {
+    _id: 'match_batch_test_1',
+    status: 'active',
+    timeControl: 'blitz',
+    isRated: true,
+    startedAt: new Date(Date.now() - 5000),
+    endsAt: new Date(Date.now() + 295000),
+    problems: ['p1'],
+    players: [
+      { user: 'u1', username: 'alpha', score: 0, solvedProblems: [], wrongSubmissions: 0 },
+      { user: 'u2', username: 'bravo', score: 0, solvedProblems: [], wrongSubmissions: 0 },
+    ],
+  };
+
+  await initLiveMatchState(fakeMatch);
+  await appendLiveAntiCheatEvent('match_batch_test_1', { user: 'u1', type: 'tab_switch', durationMs: 900 });
+  await appendLiveAntiCheatEvent('match_batch_test_1', { user: 'u1', type: 'large_paste', length: 320 });
+  await mutateLiveMatchState('match_batch_test_1', (live) => {
+    live.players[0].score += 1;
+    live.players[0].solvedProblems.push({ problem: 'p1', solvedAtMs: 4200 });
+  });
+
+  const ac = await getLiveAntiCheatEvents('match_batch_test_1');
+  assert.equal(ac.length, 2);
+
+  const flushed = await consumeLiveMatchForFlush('match_batch_test_1');
+  assert.equal(flushed.state.players[0].score, 1);
+  assert.equal(flushed.antiCheatEvents.length, 2);
 });

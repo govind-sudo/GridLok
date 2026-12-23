@@ -52,6 +52,7 @@ const submissionSchema = new mongoose.Schema({
   createdAt: {
     type: Date,
     default: Date.now,
+    index: { expireAfterSeconds: Number(process.env.SUBMISSION_TTL_SECONDS || 180 * 24 * 60 * 60) },
   },
 });
 

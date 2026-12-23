@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, Check, Megaphone, Wrench, X } from 'lucide-react';
+import { Activity, AlertTriangle, Check, Database, Mail, Megaphone, UserCheck, Wrench, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import api from '../../api/axios';
 
@@ -10,12 +10,16 @@ export default function AdminOpsTab({ setActionMsg, setError }) {
     maintenanceMessage: '',
     announcement: { enabled: false, message: '', variant: 'info' },
     judgeCircuitOpen: false,
+    atlasStorage: null,
   });
   const [metrics, setMetrics] = useState(null);
   const [maintInput, setMaintInput] = useState('');
   const [annMessage, setAnnMessage] = useState('');
   const [annVariant, setAnnVariant] = useState('info');
   const [annEnabled, setAnnEnabled] = useState(false);
+  const [testEmailTo, setTestEmailTo] = useState('');
+  const [verifyIdentifier, setVerifyIdentifier] = useState('');
+  const [busyTool, setBusyTool] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -83,8 +87,147 @@ export default function AdminOpsTab({ setActionMsg, setError }) {
     }
   };
 
+  const handleSendTestEmail = async (e) => {
+    e.preventDefault();
+    setBusyTool(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const { data } = await api.post('/admin/system/test-email', { to: testEmailTo });
+      setActionMsg(data.message);
+    } catch (err) {
+      setError(err.response?.data?.message || 'Test email failed');
+    } finally {
+      setBusyTool(false);
+    }
+  };
+
+  const handleManualVerifyUser = async (e) => {
+    e.preventDefault();
+    if (!verifyIdentifier.trim()) return;
+    setBusyTool(true);
+    setError('');
+    setActionMsg('');
+    try {
+      const { data } = await api.post('/admin/users/verify', { identifier: verifyIdentifier.trim() });
+      setActionMsg(data.message);
+      setVerifyIdentifier('');
+    } catch (err) {
+      setError(err.response?.data?.message || 'Manual verification failed');
+    } finally {
+      setBusyTool(false);
+    }
+  };
+
+  const storage = metrics?.atlasStorage || sys?.atlasStorage;
+  const mongoOps = metrics?.mongoOps;
+
   return (
     <div className="space-y-6">
+      {/* Atlas M0 512 MB Storage & 100 Ops/Sec Budget Meters */}
+      {(storage || mongoOps) && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {storage && (
+            <div className="rounded-xl border border-border bg-surface p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-hud text-sm font-bold uppercase text-white">
+                  <Database className="h-4 w-4 text-cyan-400" /> Atlas M0 Storage ({storage.totalUsedMb} / {storage.quotaMb} MB)
+                </div>
+                <span
+                  className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
+                    storage.overThreshold80 ? 'bg-rose-500/20 text-rose-300' : 'bg-neon-green/15 text-neon-green'
+                  }`}
+                >
+                  {storage.usagePct}% USED {storage.overThreshold80 ? '· >=80% ALERT' : ''}
+                </span>
+              </div>
+              <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-panel">
+                <div
+                  className={`h-full transition-all ${storage.overThreshold80 ? 'bg-rose-500' : 'bg-neon-green'}`}
+                  style={{ width: `${Math.min(100, storage.usagePct)}%` }}
+                />
+              </div>
+              <p className="mt-2 font-mono text-[10px] text-zinc-400">
+                Data: {storage.dataSizeMb} MB · Indexes: {storage.indexSizeMb} MB · Collections: {storage.collections}
+              </p>
+            </div>
+          )}
+
+          {mongoOps && (
+            <div className="rounded-xl border border-border bg-surface p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-hud text-sm font-bold uppercase text-white">
+                  <Activity className="h-4 w-4 text-neon-purple" /> Mongo Ops/Sec ({mongoOps.opsPerSec} / {mongoOps.budgetPerSec})
+                </div>
+                <span
+                  className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
+                    mongoOps.overThreshold70 ? 'bg-rose-500/20 text-rose-300' : 'bg-neon-green/15 text-neon-green'
+                  }`}
+                >
+                  {mongoOps.usagePct}% BUDGET {mongoOps.overThreshold70 ? '· >=70% ALERT' : ''}
+                </span>
+              </div>
+              <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-panel">
+                <div
+                  className={`h-full transition-all ${mongoOps.overThreshold70 ? 'bg-rose-500' : 'bg-neon-purple'}`}
+                  style={{ width: `${Math.min(100, mongoOps.usagePct)}%` }}
+                />
+              </div>
+              <p className="mt-2 font-mono text-[10px] text-zinc-400">
+                Writes/s: {mongoOps.writesPerSec} · Reads/s: {mongoOps.readsPerSec} · Peak: {mongoOps.peakOpsPerSec}/s
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Email Deliverability Test & Manual User Verification */}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <form onSubmit={handleSendTestEmail} className="rounded-xl border border-border bg-surface p-5 space-y-3">
+          <div className="flex items-center gap-2 font-hud text-sm font-bold uppercase text-white">
+            <Mail className="h-4 w-4 text-neon-green" /> Send Test Email (SPF/DKIM Check)
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="email"
+              value={testEmailTo}
+              onChange={(e) => setTestEmailTo(e.target.value)}
+              placeholder="Leave blank to send to your admin email"
+              className="flex-1 rounded border border-white/10 bg-panel px-3 py-2 text-xs text-white outline-none focus:border-neon-green"
+            />
+            <button
+              type="submit"
+              disabled={busyTool}
+              className="rounded-lg bg-neon-green px-4 py-2 font-mono text-xs font-bold text-obsidian hover:brightness-110 disabled:opacity-50"
+            >
+              Send Test
+            </button>
+          </div>
+        </form>
+
+        <form onSubmit={handleManualVerifyUser} className="rounded-xl border border-border bg-surface p-5 space-y-3">
+          <div className="flex items-center gap-2 font-hud text-sm font-bold uppercase text-white">
+            <UserCheck className="h-4 w-4 text-cyan-300" /> Manually Verify Player Email (Audit Logged)
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              required
+              value={verifyIdentifier}
+              onChange={(e) => setVerifyIdentifier(e.target.value)}
+              placeholder="Username or email address..."
+              className="flex-1 rounded border border-white/10 bg-panel px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
+            />
+            <button
+              type="submit"
+              disabled={busyTool}
+              className="rounded-lg border border-cyan-400/50 bg-cyan-500/15 px-4 py-2 font-mono text-xs font-bold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+            >
+              Verify User
+            </button>
+          </div>
+        </form>
+      </div>
       {/* Live Judge Metrics Snapshot */}
       {metrics && (
         <div className="rounded-xl border border-border bg-surface p-5">

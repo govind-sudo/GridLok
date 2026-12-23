@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import mongoose from 'mongoose';
+import AuthToken from '../models/AuthToken.js';
 import Match from '../models/Match.js';
 import Problem from '../models/Problem.js';
 import Report from '../models/Report.js';
 import User from '../models/User.js';
-import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import { invalidateAuthUserCache, requireAdmin, requireAuth } from '../middleware/auth.js';
+import { getAtlasStorageUsage } from '../services/db.js';
+import { sendTemplatedEmail } from '../services/emailService.js';
 import { logger } from '../services/logger.js';
 import { getPublicSystemState, updateSystemSettings } from '../services/systemState.js';
 import adminProblemsRouter from './adminProblems.js';
@@ -152,7 +155,7 @@ router.post('/users/:userId/ban', async (req, res) => {
 
     const user = await User.findByIdAndUpdate(
       userId,
-      { $set: { isBanned: true } },
+      { $set: { isBanned: true }, $inc: { tokenVersion: 1 } },
       { new: true }
     ).select('username email role isBanned');
 
@@ -160,6 +163,7 @@ router.post('/users/:userId/ban', async (req, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
+    await invalidateAuthUserCache(userId);
     logger.info({ adminAudit: true, adminId: String(req.user._id), action: 'ban_user', targetUserId: userId }, 'Admin banned user');
     return res.status(200).json({ user });
   } catch (error) {
@@ -198,6 +202,12 @@ router.patch('/reports/:id', async (req, res) => {
       : 'resolved';
     const adminNotes = typeof req.body.adminNotes === 'string' ? req.body.adminNotes.slice(0, 1000) : '';
 
+    const ttlDays = Math.max(7, Number(process.env.REPORT_TTL_DAYS || 90));
+    const expiresAt =
+      status === 'resolved' || status === 'dismissed'
+        ? new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000)
+        : null;
+
     const report = await Report.findByIdAndUpdate(
       id,
       {
@@ -206,6 +216,7 @@ router.patch('/reports/:id', async (req, res) => {
           adminNotes,
           reviewedBy: req.user._id,
           reviewedAt: new Date(),
+          expiresAt,
         },
       },
       { new: true }
@@ -223,11 +234,87 @@ router.patch('/reports/:id', async (req, res) => {
   }
 });
 
+// ---- Admin Email Verification & Deliverability Test ----
+router.post('/users/verify', async (req, res) => {
+  try {
+    const identifier = String(req.body.identifier || '').trim();
+    if (!identifier) {
+      return res.status(400).json({ message: 'Username or email is required' });
+    }
+    const lower = identifier.toLowerCase();
+    const user = await User.findOne({
+      deletedAt: null,
+      $or: [{ email: lower }, { username: identifier }],
+    });
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    user.emailVerified = true;
+    await user.save();
+    await invalidateAuthUserCache(user._id);
+    await AuthToken.deleteMany({ user: user._id, type: 'verify_email' });
+
+    logger.info(
+      {
+        adminAudit: true,
+        adminId: String(req.user._id),
+        action: 'manual_verify_user',
+        targetUserId: String(user._id),
+        targetUsername: user.username,
+      },
+      'Admin manually verified user email'
+    );
+
+    return res.status(200).json({
+      message: `Manually verified ${user.username}`,
+      user: { _id: user._id, username: user.username, emailVerified: user.emailVerified },
+    });
+  } catch (error) {
+    logger.error({ err: error.message }, 'Admin manual verify user error');
+    return res.status(500).json({ message: 'Failed to verify user' });
+  }
+});
+
+router.post('/system/test-email', async (req, res) => {
+  try {
+    const to = String(req.body.to || req.user.email || '').trim().toLowerCase();
+    if (!to || !to.includes('@')) {
+      return res.status(400).json({ message: 'Valid recipient email address required' });
+    }
+    const delivery = await sendTemplatedEmail({
+      to,
+      subject: 'GridLok Deliverability Test Email',
+      title: 'SMTP / Resend / Brevo Test Passed',
+      preheader: 'Your transactional email pipeline is configured.',
+      username: req.user.username,
+      bodyHtml: `<p>This test email was triggered from the GridLok Admin Ops console using provider <strong>${process.env.EMAIL_PROVIDER || 'console'}</strong>.</p>`,
+      ctaLabel: 'Open GridLok',
+      ctaUrl: (process.env.CLIENT_URL || (process.env.DOMAIN ? `https://${process.env.DOMAIN}` : 'http://localhost:5173')).split(',')[0].trim(),
+    });
+    logger.info(
+      { adminAudit: true, adminId: String(req.user._id), action: 'send_test_email', driver: delivery?.driver },
+      'Admin sent deliverability test email'
+    );
+    return res.status(200).json({
+      ok: true,
+      driver: delivery?.driver || (process.env.EMAIL_PROVIDER || 'console'),
+      message: `Test email dispatched via ${delivery?.driver || (process.env.EMAIL_PROVIDER || 'console')}.`,
+    });
+  } catch (error) {
+    logger.error({ err: error.message }, 'Admin send test email failed');
+    return res.status(500).json({ message: `Email delivery failed: ${error.message}` });
+  }
+});
+
 // ---- System Maintenance & Announcements ----
 router.get('/system', async (_req, res) => {
   try {
-    const state = await getPublicSystemState();
-    return res.status(200).json(state);
+    const [state, atlasStorage] = await Promise.all([
+      getPublicSystemState(),
+      getAtlasStorageUsage(),
+    ]);
+    return res.status(200).json({ ...state, atlasStorage });
   } catch (error) {
     return res.status(500).json({ message: 'Failed to load system status' });
   }

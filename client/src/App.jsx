@@ -141,14 +141,14 @@ function AppShell() {
         {showVerifyBanner && (
           <div className="border-b border-amber-400/30 bg-amber-500/10 px-4 py-2 text-center font-mono text-xs text-amber-200">
             <MailCheck className="mr-1.5 inline h-3.5 w-3.5" />
-            Verify your email address to unlock Ranked Matchmaking & Daily Leaderboards (Practice is unlocked).{' '}
+            Ranked matchmaking & Daily Leaderboards are locked until you verify your email to keep Elo fair (Practice remains open).{' '}
             <button
               type="button"
               onClick={handleResendVerification}
               disabled={resendingVerify}
-              className="ml-2 underline hover:text-white disabled:opacity-50"
+              className="ml-2 font-bold text-white underline hover:text-neon-green disabled:opacity-50"
             >
-              {resendingVerify ? 'Sending...' : 'Resend link'}
+              {resendingVerify ? 'Sending...' : 'Resend verification email'}
             </button>
           </div>
         )}

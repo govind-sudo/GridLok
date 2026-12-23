@@ -64,6 +64,11 @@ const reportSchema = new mongoose.Schema(
       default: '',
       maxlength: 500,
     },
+    expiresAt: {
+      type: Date,
+      default: null,
+      index: { expireAfterSeconds: 0 },
+    },
   },
   { timestamps: true }
 );

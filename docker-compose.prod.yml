@@ -29,6 +29,7 @@ services:
     environment:
       PORT: 5000
       NODE_ENV: production
+      UV_THREADPOOL_SIZE: "16"
       REDIS_URL: redis://redis:6379
       JUDGE0_API_URL: http://judge0-server:2358
     depends_on:
@@ -60,7 +61,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
     volumes:
       - redis_data:/data
     networks:
